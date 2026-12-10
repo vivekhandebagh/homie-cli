@@ -22,3 +22,6 @@ ray = ["ray[default]>=2.9.0"]
 
 [project.scripts]
 homie = "homie.cli:cli"
+
+[tool.hatch.build.targets.wheel]
+packages = ["homie"]
