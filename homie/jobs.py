@@ -45,6 +45,64 @@ def generate_job_id() -> str:
     return uuid.uuid4().hex[:8]
 
 
+MAX_PAYLOAD_BYTES = 100 * 1024 * 1024  # largest job message a worker accepts
+
+# Folders skipped when a whole directory is sent with -f
+SKIP_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules", ".mypy_cache", ".pytest_cache"}
+
+
+def safe_relpath(name: str) -> str:
+    """Return name as a normalized relative path, or raise ValueError.
+
+    Job file names come from the network, so they must never point outside the
+    job's folder (no absolute paths, no '..').
+    """
+    if not name or "\\" in name:
+        raise ValueError(f"Invalid file path in job: {name!r}")
+    norm = os.path.normpath(name)
+    if os.path.isabs(norm) or norm == "." or norm.split(os.sep)[0] == "..":
+        raise ValueError(f"Invalid file path in job: {name!r}")
+    return norm
+
+
+def _job_path(fp: Path, base: Path) -> str:
+    """Path a file should have inside the job folder.
+
+    Files under the script's folder keep their layout relative to it
+    (proj/src/model.py -> src/model.py when running proj/train.py); anything
+    else lands at the top level under its own name.
+    """
+    try:
+        return fp.resolve().relative_to(base).as_posix()
+    except ValueError:
+        return fp.name
+
+
+def collect_files(paths: list[str], base: Path) -> dict[str, bytes]:
+    """Read files and folders given with -f, keeping their relative layout."""
+    files: dict[str, bytes] = {}
+    for raw in paths:
+        fp = Path(raw)
+        if not fp.exists():
+            raise FileNotFoundError(f"File not found: {raw}")
+        if fp.is_dir():
+            root = fp.resolve()
+            try:
+                prefix = root.relative_to(base).as_posix()
+            except ValueError:
+                prefix = root.name
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+                for name in filenames:
+                    full = Path(dirpath) / name
+                    rel = full.relative_to(root).as_posix()
+                    key = rel if prefix in ("", ".") else f"{prefix}/{rel}"
+                    files[key] = full.read_bytes()
+        else:
+            files[_job_path(fp, base)] = fp.read_bytes()
+    return files
+
+
 def create_job(
     sender: str,
     script_path: str,
@@ -53,20 +111,20 @@ def create_job(
     require_gpu: bool = False,
     image: str = "python:3.11-slim",
 ) -> Job:
-    """Create a job from a script file."""
+    """Create a job from a script file.
+
+    extra_files may name files or folders; their paths relative to the
+    script's folder are preserved so imports like `from src.model import X`
+    keep working on the peer.
+    """
     path = Path(script_path)
     if not path.exists():
         raise FileNotFoundError(f"Script not found: {script_path}")
 
-    with open(path, "rb") as f:
-        code = f.read()
-
-    files = {}
-    for file_path in extra_files or []:
-        fp = Path(file_path)
-        if fp.exists():
-            with open(fp, "rb") as f:
-                files[fp.name] = f.read()
+    code = path.read_bytes()
+    base = path.resolve().parent
+    files = collect_files(list(extra_files or []), base)
+    files.pop(path.name, None)  # the script itself is sent separately
 
     return Job(
         job_id=generate_job_id(),
@@ -137,10 +195,14 @@ def deserialize_job(data: str, group_secret: str) -> Job:
     if abs(time.time() - job_data["timestamp"]) > 300:
         raise ValueError("Job authentication failed - timestamp too old")
 
+    filename = safe_relpath(job_data["filename"])
+    for name in job_data["files"]:
+        safe_relpath(name)
+
     return Job(
         job_id=job_data["job_id"],
         sender=job_data["sender"],
-        filename=job_data["filename"],
+        filename=filename,
         code=base64.b64decode(job_data["code"]),
         image=job_data.get("image", "python:3.11-slim"),
         args=job_data["args"],

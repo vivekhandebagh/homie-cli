@@ -25,8 +25,11 @@ class HomieConfig:
     # Container settings (for plug)
     container_cpu_limit: float = 2.0
     container_memory_limit: str = "4g"
-    container_timeout: int = 600
+    container_timeout: int = 600  # seconds; 0 or less means no limit
     container_network: str = "none"
+    container_pids_limit: int = 512  # processes + threads (PyTorch uses many threads)
+    max_concurrent_jobs: int = 1  # jobs this machine runs at once; extra jobs are refused
+    result_retention: int = 3600  # seconds a finished job's output is kept for re-attach
 
     # Environment settings (for mooch)
     envs: dict = field(default_factory=lambda: {"py": "python:3.11-slim"})
@@ -67,6 +70,9 @@ def save_config(config: HomieConfig) -> None:
         "container_memory_limit": config.container_memory_limit,
         "container_timeout": config.container_timeout,
         "container_network": config.container_network,
+        "container_pids_limit": config.container_pids_limit,
+        "max_concurrent_jobs": config.max_concurrent_jobs,
+        "result_retention": config.result_retention,
         "envs": config.envs,
         "default_env": config.default_env,
         "heartbeat_interval": config.heartbeat_interval,

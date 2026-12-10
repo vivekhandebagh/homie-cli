@@ -60,6 +60,10 @@ homie run train.py --epochs 10
 | `homie run -n raj script.py` | Run on specific peer |
 | `homie run --gpu train.py` | Run on peer with GPU |
 | `homie run -f data.csv script.py` | Include additional files |
+| `homie run -f src/ train.py` | Include a whole folder (layout is kept) |
+| `homie attach <job_id>` | Re-attach to a job you sent: replay output, collect files |
+| `homie ps` | List running (and finished, uncollected) jobs on peers |
+| `homie kill <job_id>` | Kill a job you sent |
 | `homie config` | Show current configuration |
 | `homie whoami` | Show your identity |
 
@@ -126,6 +130,18 @@ $ homie run train.py --epochs 10
    - Non-root user
 5. **Results**: Output streams back, files are transferred when done
 
+### Files and folders
+
+- The script's folder is the job's root. Anything passed with `-f` keeps its path relative to the script, so `homie run proj/train.py -f proj/src` gives the job `train.py` and `src/...`, and `from src.model import X` works.
+- The job folder is mounted at the image's `WORKDIR` (or `/workspace`). Whatever the image baked into that folder (code, configs) is copied in first, so it stays visible next to your script.
+- Every file the job creates or changes in its folder is sent back and saved under your current folder, keeping subfolders (`out/model.pt`).
+- A job message is capped at 100 MB, so put large datasets and pretrained weights in the Docker image (ideally outside `WORKDIR`, e.g. `/data`, so they aren't copied for every job).
+- Containers have no network, so dependencies must be in the image. `HOME` is `/tmp`, so library caches work.
+
+### Long jobs and dropped connections
+
+The job runs on the peer independently of your connection. The peer sends a keepalive every 15s, so quiet stretches (a slow epoch) are fine. If your connection drops, `homie run` re-attaches automatically for up to 10 minutes, picking up where it left off. If your laptop sleeps or you quit, run `homie attach <job_id>` later: finished results are kept on the peer for an hour (`result_retention`).
+
 ## Security
 
 This is designed for **trusted friends on a trusted network**. The security model:
@@ -150,7 +166,10 @@ discovery_port: 5555
 worker_port: 5556
 container_cpu_limit: 2.0
 container_memory_limit: 4g
-container_timeout: 600
+container_timeout: 600        # seconds, 0 = no limit
+container_pids_limit: 512     # processes + threads per job
+max_concurrent_jobs: 1        # extra jobs are refused while busy
+result_retention: 3600        # seconds to keep finished results for attach
 ```
 
 ### Setting Resource Limits
@@ -164,8 +183,11 @@ homie config --cpu 4
 # Set memory limit (e.g., 4g, 8g, 16g)
 homie config --memory 8g
 
-# Set job timeout in seconds (default: 600 = 10 min)
+# Set job timeout in seconds (default: 600 = 10 min, 0 = no limit)
 homie config --timeout 1800
+
+# Run more than one job at a time
+homie config --max-jobs 2
 
 # View current settings
 homie config
@@ -178,6 +200,14 @@ homie config
 - All-in: `homie config --cpu 8 --memory 16g`
 
 After changing settings, restart `homie up` for them to take effect.
+
+### Docker Not Detected (macOS)
+
+If `homie up` says Docker isn't available while Docker Desktop is running, the Docker Python library is probably looking for `/var/run/docker.sock`, which newer Docker Desktop installs don't create. Either enable "Allow the default Docker socket" in Docker Desktop's advanced settings, or add this to your shell profile:
+
+```bash
+export DOCKER_HOST=unix://$HOME/.docker/run/docker.sock
+```
 
 ### Network Troubleshooting
 

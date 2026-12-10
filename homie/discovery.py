@@ -47,6 +47,25 @@ class Peer:
         }
 
 
+def pick_best_peer(peers: list[Peer], require_gpu: bool = False) -> Optional[Peer]:
+    """Pick the idle peer best suited to run a job, or None if none fits."""
+    available = [
+        p for p in peers
+        if p.status == "idle" and (not require_gpu or p.gpu_name)
+    ]
+    if not available:
+        return None
+
+    # Prefer more free RAM and less CPU usage
+    def score(p: Peer) -> float:
+        ram_score = p.ram_free_gb
+        cpu_score = (100 - p.cpu_percent_used) / 100
+        gpu_bonus = 2.0 if p.gpu_name and require_gpu else 0
+        return ram_score * cpu_score + gpu_bonus
+
+    return max(available, key=score)
+
+
 def sign_heartbeat(data: dict, secret: str) -> str:
     """Sign heartbeat data with group secret."""
     msg = json.dumps(data, sort_keys=True).encode()
@@ -92,8 +111,8 @@ class Discovery:
         """Start the discovery service.
 
         Args:
-            listen: If True, bind to port and listen for peers (for homie up).
-                   If False, only send broadcasts and receive responses (for homie peers/run).
+            listen: If True, also broadcast our own heartbeat (for homie up).
+                   If False, only listen for other peers (for homie peers/run).
         """
         if self._running:
             return
@@ -101,34 +120,33 @@ class Discovery:
         self._running = True
         self._listen_mode = listen
 
-        # Create broadcast socket
-        self._broadcast_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._broadcast_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        self._broadcast_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        # Listen socket shares the discovery port (SO_REUSEPORT), so a
+        # one-off `homie peers` can hear heartbeats even while `homie up`
+        # runs on the same machine.
+        self._listen_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._listen_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            try:
+                self._listen_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            except OSError:
+                pass
+        self._listen_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        self._listen_socket.bind(("", self.config.discovery_port))
+        self._listen_socket.settimeout(1.0)
 
-        if listen:
-            # Full listen mode - bind to port (for homie up)
-            self._listen_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            self._listen_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self._listen_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-            self._listen_socket.bind(("", self.config.discovery_port))
-            self._listen_socket.settimeout(1.0)
-        else:
-            # Client mode - use a random port to receive responses
-            self._listen_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            self._listen_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self._listen_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-            self._listen_socket.bind(("", 0))  # Random available port
-            self._listen_socket.settimeout(1.0)
-
-        # Start threads
-        self._broadcast_thread = threading.Thread(target=self._broadcast_loop, daemon=True)
         self._listen_thread = threading.Thread(target=self._listen_loop, daemon=True)
         self._cleanup_thread = threading.Thread(target=self._cleanup_loop, daemon=True)
-
-        self._broadcast_thread.start()
         self._listen_thread.start()
         self._cleanup_thread.start()
+
+        if listen:
+            # Only a running daemon announces itself: a one-off command
+            # isn't a worker and must not show up as an available peer.
+            self._broadcast_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self._broadcast_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            self._broadcast_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self._broadcast_thread = threading.Thread(target=self._broadcast_loop, daemon=True)
+            self._broadcast_thread.start()
 
     def stop(self) -> None:
         """Stop the discovery service."""
@@ -185,25 +203,7 @@ class Discovery:
 
     def get_best_peer(self, require_gpu: bool = False) -> Optional[Peer]:
         """Get the best available peer for running a job."""
-        peers = self.get_peers()
-
-        # Filter by status and GPU requirement
-        available = [
-            p for p in peers
-            if p.status == "idle" and (not require_gpu or p.gpu_name)
-        ]
-
-        if not available:
-            return None
-
-        # Score peers: prefer more free RAM, less CPU usage
-        def score(p: Peer) -> float:
-            ram_score = p.ram_free_gb
-            cpu_score = (100 - p.cpu_percent_used) / 100
-            gpu_bonus = 2.0 if p.gpu_name and require_gpu else 0
-            return ram_score * cpu_score + gpu_bonus
-
-        return max(available, key=score)
+        return pick_best_peer(self.get_peers(), require_gpu)
 
     def _build_heartbeat(self) -> dict:
         """Build heartbeat message."""

@@ -11,7 +11,7 @@ from rich.console import Console
 from . import __version__
 from .client import Client
 from .config import get_or_create_config, save_config, HomieConfig
-from .discovery import Discovery, Peer
+from .discovery import Discovery, Peer, pick_best_peer
 from .jobs import create_job
 from .ui import (
     LiveDashboard,
@@ -302,25 +302,12 @@ def run(script: str, peer: str, env_name: str, image: str, files: tuple, gpu: bo
             console.print(f"[red]Peer '{peer}' not found[/]")
             sys.exit(1)
     else:
-        # Find best available peer
-        available = [
-            p for p in peer_list
-            if p.status == "idle" and (not gpu or p.gpu_name)
-        ]
-        if not available:
+        target_peer = pick_best_peer(peer_list, require_gpu=gpu)
+        if not target_peer:
             console.print("[red]No available peers found[/]")
             if gpu:
                 console.print("[dim]Try without --gpu flag, or wait for a peer with GPU[/]")
             sys.exit(1)
-
-        # Score and pick best
-        def score(p):
-            ram_score = p.ram_free_gb
-            cpu_score = (100 - p.cpu_percent_used) / 100
-            gpu_bonus = 2.0 if p.gpu_name and gpu else 0
-            return ram_score * cpu_score + gpu_bonus
-
-        target_peer = max(available, key=score)
 
     # Create job
     try:
@@ -339,49 +326,136 @@ def run(script: str, peer: str, env_name: str, image: str, files: tuple, gpu: bo
     # Print job start
     print_job_start(target_peer.name, job.job_id, job.filename, job.args)
 
-    # Streaming output callbacks
-    def on_stdout(data: str):
-        # Print each chunk as it arrives (handle partial lines)
-        for line in data.splitlines(keepends=True):
-            if line.endswith('\n'):
-                print_job_output(target_peer.name, line.rstrip('\n'))
-            else:
-                # Partial line - print without newline prefix
-                console.print(f"[dim][{target_peer.name}][/] {line}", end="")
-
-    def on_stderr(data: str):
-        for line in data.splitlines(keepends=True):
-            console.print(f"[red]{line.rstrip()}")
-
-    # Send job with streaming output
+    out = _JobOutput(target_peer.name)
     client = Client(config)
     result = client.run_job(
         target_peer,
         job,
-        on_stdout=on_stdout,
-        on_stderr=on_stderr,
+        on_stdout=out.stdout,
+        on_stderr=out.stderr,
+        on_reconnect=out.notice,
     )
+    out.flush()
+    _finish_job(result, target_peer.name)
 
-    # Note: stdout/stderr already printed via streaming, but final result may have more
-    # (e.g., if connection was lost mid-stream)
 
-    # Save output files
+@cli.command()
+@click.argument("job_id")
+@click.option("--peer", "-p", default=None, help="Peer running the job (default: from your job history)")
+@click.option("--wait", "-w", default=3, help="Seconds to wait for peer discovery")
+def attach(job_id: str, peer: str, wait: int):
+    """Re-attach to a job you sent: replay its output and collect its files.
+
+    Use this if 'homie run' was interrupted (laptop slept, Ctrl+C, network
+    dropped). The job keeps running on the peer, and finished results are
+    kept there for an hour by default.
+    """
+    config = get_or_create_config()
+
+    if not peer:
+        from .history import read_history
+        sent = [e for e in read_history(role="mooch") if e.job_id == job_id]
+        if not sent:
+            console.print(f"[red]Job {job_id} isn't in your history. Pass the peer with -p.[/]")
+            sys.exit(1)
+        peer = sent[0].peer
+
+    target_peer = next((p for p in _find_peers(config, wait) if p.name == peer), None)
+    if not target_peer:
+        console.print(f"[red]Peer '{peer}' not found on the network[/]")
+        sys.exit(1)
+
+    console.print(f"[dim]Attaching to job {job_id} on {peer}...[/]")
+    out = _JobOutput(target_peer.name)
+    result = Client(config).attach(
+        target_peer, job_id, on_stdout=out.stdout, on_stderr=out.stderr, on_reconnect=out.notice
+    )
+    out.flush()
+    _finish_job(result, target_peer.name)
+
+
+class _JobOutput:
+    """Prints a job's streamed output line by line, prefixed with the peer name.
+
+    Chunks can split lines anywhere, so partial lines are held until they're
+    complete. Output is printed without Rich markup so text like "[red]" in a
+    job's logs shows up literally.
+    """
+
+    def __init__(self, peer_name: str):
+        self.peer_name = peer_name
+        self._partial = {"stdout": "", "stderr": ""}
+
+    def _emit(self, stream: str, line: str) -> None:
+        from rich.text import Text
+        text = Text(f"[{self.peer_name}] ", style="dim")
+        text.append(line, style="red" if stream == "stderr" else "")
+        console.print(text)
+
+    def _feed(self, stream: str, data: str) -> None:
+        buf = self._partial[stream] + data
+        *lines, self._partial[stream] = buf.split("\n")
+        for line in lines:
+            self._emit(stream, line.rstrip("\r"))
+
+    def stdout(self, data: str) -> None:
+        self._feed("stdout", data)
+
+    def stderr(self, data: str) -> None:
+        self._feed("stderr", data)
+
+    def notice(self, message: str) -> None:
+        console.print(f"[yellow]{message}[/]")
+
+    def flush(self) -> None:
+        for stream, rest in self._partial.items():
+            if rest:
+                self._emit(stream, rest)
+            self._partial[stream] = ""
+
+
+def _finish_job(result, peer_name: str) -> None:
+    """Save a finished job's files and print its outcome; exits non-zero on failure."""
+    from .jobs import safe_relpath
+
     output_files = []
     for filename, content in result.output_files.items():
-        output_path = Path(filename)
+        try:
+            rel = safe_relpath(filename)  # never write outside the current folder
+        except ValueError:
+            console.print(f"[yellow]Skipped unsafe output path from {peer_name}: {filename!r}[/]")
+            continue
+        output_path = Path(rel)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_bytes(content)
-        output_files.append(filename)
+        output_files.append(rel)
 
-    # Print result
     if result.error:
+        if output_files:
+            console.print(f"[dim]Saved: {', '.join(output_files)}[/]")
         print_job_error(result.error)
         sys.exit(1)
     elif result.exit_code != 0:
+        if output_files:
+            console.print(f"[dim]Saved: {', '.join(output_files)}[/]")
         print_job_error(f"Exit code: {result.exit_code}")
         sys.exit(result.exit_code)
     else:
         print_job_complete(result.runtime_seconds, output_files)
+
+
+def _find_peers(config, wait: int) -> list:
+    """Peers from the running daemon's cache, or a short discovery scan."""
+    cached = _get_peers_from_cache(config)
+    if cached:
+        return cached
+    console.print(f"[dim]Discovering peers for {wait} seconds...[/]")
+    discovery = Discovery(config)
+    discovery.start(listen=False)
+    time.sleep(wait)
+    peers = discovery.get_peers()
+    discovery.stop()
+    return peers
 
 
 @cli.command()
@@ -425,7 +499,7 @@ def ps(peer: str, wait: int):
             console.print(f"[dim]{p.name}:[/] [red]connection failed[/]")
             continue
         if not jobs:
-            console.print(f"[dim]{p.name}:[/] no jobs running")
+            console.print(f"[dim]{p.name}:[/] no jobs")
             continue
 
         console.print(f"[bold]{p.name}[/]:")
@@ -436,7 +510,9 @@ def ps(peer: str, wait: int):
             start_time = job.get("start_time", 0)
             elapsed = time.time() - start_time if start_time else 0
             elapsed_str = f"{int(elapsed)}s" if elapsed < 60 else f"{int(elapsed/60)}m{int(elapsed%60)}s"
-            console.print(f"  [cyan]{job_id}[/]  {filename}  from [green]{sender}[/]  ({elapsed_str})")
+            status = job.get("status", "running")
+            tag = "" if status == "running" else "  [yellow]finished - collect with 'homie attach'[/]"
+            console.print(f"  [cyan]{job_id}[/]  {filename}  from [green]{sender}[/]  ({elapsed_str}){tag}")
             total_jobs += 1
 
     if total_jobs == 0:
@@ -510,8 +586,10 @@ def kill(job_id: str, local: bool, peer: str, wait: int):
 @cli.command()
 @click.option("--cpu", type=float, help="Set CPU core limit (e.g., 2.0)")
 @click.option("--memory", type=str, help="Set memory limit (e.g., 4g, 8g)")
-@click.option("--timeout", type=int, help="Set job timeout in seconds")
-def config(cpu: float, memory: str, timeout: int):
+@click.option("--timeout", type=int, help="Set job timeout in seconds (0 = no limit)")
+@click.option("--max-jobs", type=int, help="Max jobs this machine runs at once")
+@click.option("--pids", type=int, help="Max processes/threads per job")
+def config(cpu: float, memory: str, timeout: int, max_jobs: int, pids: int):
     """Show or update configuration."""
     cfg = get_or_create_config()
 
@@ -528,7 +606,15 @@ def config(cpu: float, memory: str, timeout: int):
     if timeout is not None:
         cfg.container_timeout = timeout
         changed = True
-        console.print(f"[green]✓[/] Timeout set to {timeout}s")
+        console.print(f"[green]✓[/] Timeout set to {timeout}s" if timeout > 0 else "[green]✓[/] Timeout disabled")
+    if max_jobs is not None:
+        cfg.max_concurrent_jobs = max(1, max_jobs)
+        changed = True
+        console.print(f"[green]✓[/] Max concurrent jobs set to {cfg.max_concurrent_jobs}")
+    if pids is not None:
+        cfg.container_pids_limit = pids
+        changed = True
+        console.print(f"[green]✓[/] Process limit set to {pids}")
 
     if changed:
         save_config(cfg)
@@ -545,7 +631,10 @@ def config(cpu: float, memory: str, timeout: int):
     console.print()
     console.print(f"  [dim]CPU Limit:[/]        {cfg.container_cpu_limit} cores")
     console.print(f"  [dim]Memory Limit:[/]     {cfg.container_memory_limit}")
-    console.print(f"  [dim]Timeout:[/]          {cfg.container_timeout}s")
+    console.print(f"  [dim]Timeout:[/]          {f'{cfg.container_timeout}s' if cfg.container_timeout > 0 else 'none'}")
+    console.print(f"  [dim]Max Jobs:[/]         {cfg.max_concurrent_jobs} at once")
+    console.print(f"  [dim]Process Limit:[/]    {cfg.container_pids_limit}")
+    console.print(f"  [dim]Keep Results:[/]     {cfg.result_retention // 60} min")
     console.print()
     console.print(f"  [dim]Default Env:[/]      {cfg.default_env} ({cfg.envs.get(cfg.default_env, 'not set')})")
     console.print(f"  [dim]Environments:[/]     {len(cfg.envs)} configured")

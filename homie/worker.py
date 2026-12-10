@@ -1,4 +1,24 @@
-"""TCP worker daemon for receiving and executing jobs."""
+"""TCP worker daemon for receiving and executing jobs.
+
+Wire protocol (all lengths are 4-byte big-endian):
+
+  client -> worker, first byte picks the request:
+    J <len> <job json>        submit a job, then stream it (see below)
+    A <len> <attach json>     re-attach to a job's stream from an offset
+    K <len> <kill json>       kill a job          -> b'1' / b'0'
+    L <len> <list json>       list jobs           -> b'1' <len> <json> / b'0'
+
+  worker -> client while streaming a job:
+    O <len> <bytes>           stdout chunk
+    E <len> <bytes>           stderr chunk
+    H                         keepalive, sent when there's been no output for a while
+    R <len> <result json>     final result (also used for errors); stream ends
+
+Jobs run in their own thread, independent of any connection. Output is
+buffered on the job, so a client that loses its connection can re-attach (A)
+and continue from the last chunk it saw, and a finished job's result stays
+available for `result_retention` seconds.
+"""
 
 import json
 import socket
@@ -10,16 +30,44 @@ from typing import Callable, Optional
 from .config import HomieConfig
 from .container import ContainerConfig, ContainerExecutor, OutputChunk
 from .history import append_job_start, update_job_completion
-from .jobs import Job, JobResult, deserialize_job, serialize_result
+from .jobs import (
+    MAX_PAYLOAD_BYTES,
+    Job,
+    JobResult,
+    deserialize_job,
+    serialize_result,
+    verify_auth_hmac,
+)
+
+KEEPALIVE_INTERVAL = 15.0  # seconds without output before sending 'H'
+AUTH_MAX_AGE = 300  # seconds a signed request stays valid
 
 
 @dataclass
 class RunningJob:
-    """A currently running job."""
+    """A job on this worker: its buffered output and, once done, its result."""
 
     job: Job
     start_time: float = field(default_factory=time.time)
-    thread: Optional[threading.Thread] = None
+    events: list[tuple[bytes, bytes]] = field(default_factory=list)  # (b'O'|b'E', data)
+    result: Optional[JobResult] = None
+    finished_at: Optional[float] = None
+    cond: threading.Condition = field(default_factory=threading.Condition)
+
+    @property
+    def done(self) -> bool:
+        return self.result is not None
+
+    def add_output(self, kind: bytes, data: bytes) -> None:
+        with self.cond:
+            self.events.append((kind, data))
+            self.cond.notify_all()
+
+    def finish(self, result: JobResult) -> None:
+        with self.cond:
+            self.result = result
+            self.finished_at = time.time()
+            self.cond.notify_all()
 
 
 class Worker:
@@ -43,10 +91,11 @@ class Worker:
                 memory_limit=config.container_memory_limit,
                 timeout=config.container_timeout,
                 network_mode=config.container_network,
+                pids_limit=config.container_pids_limit,
             )
         )
 
-        self._running_jobs: dict[str, RunningJob] = {}
+        self._jobs: dict[str, RunningJob] = {}  # running and recently finished
         self._lock = threading.Lock()
         self._running = False
         self._server_socket: Optional[socket.socket] = None
@@ -59,14 +108,12 @@ class Worker:
 
         self._running = True
 
-        # Create TCP server socket
         self._server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._server_socket.bind(("", self.config.worker_port))
         self._server_socket.listen(5)
         self._server_socket.settimeout(1.0)
 
-        # Start server thread
         self._server_thread = threading.Thread(target=self._server_loop, daemon=True)
         self._server_thread.start()
 
@@ -87,14 +134,25 @@ class Worker:
     def get_running_jobs(self) -> list[RunningJob]:
         """Get list of currently running jobs."""
         with self._lock:
-            return list(self._running_jobs.values())
+            return [j for j in self._jobs.values() if not j.done]
+
+    def kill_job(self, job_id: str) -> bool:
+        """Kill a job running on this worker (local call)."""
+        return self._executor.kill_job(job_id)
+
+    # ------------------------------------------------------------------
+    # Connection handling
+    # ------------------------------------------------------------------
 
     def _server_loop(self) -> None:
         """Accept incoming connections."""
+        last_purge = time.time()
         while self._running:
+            if time.time() - last_purge > 60:
+                self._purge_finished()
+                last_purge = time.time()
             try:
                 conn, addr = self._server_socket.accept()
-                # Handle each connection in a new thread
                 thread = threading.Thread(
                     target=self._handle_connection,
                     args=(conn, addr),
@@ -106,24 +164,32 @@ class Worker:
             except Exception:
                 pass
 
+    def _purge_finished(self) -> None:
+        """Forget finished jobs older than the retention window."""
+        cutoff = time.time() - self.config.result_retention
+        with self._lock:
+            for job_id in [
+                jid for jid, j in self._jobs.items()
+                if j.finished_at is not None and j.finished_at < cutoff
+            ]:
+                del self._jobs[job_id]
+
     def _handle_connection(self, conn: socket.socket, addr: tuple) -> None:
         """Handle a single client connection."""
         try:
             conn.settimeout(30.0)
 
-            # Receive message type (1 byte)
-            msg_type = self._recv_exactly(conn, 1)
+            msg_type = _recv_exactly(conn, 1)
             if not msg_type:
                 return
 
             if msg_type == b'J':
-                # Job submission
                 self._handle_job_submission(conn)
+            elif msg_type == b'A':
+                self._handle_attach(conn)
             elif msg_type == b'K':
-                # Kill request
                 self._handle_kill_request(conn)
             elif msg_type == b'L':
-                # List jobs request
                 self._handle_list_request(conn)
             else:
                 self._send_error(conn, f"Unknown message type: {msg_type}")
@@ -136,84 +202,139 @@ class Worker:
         finally:
             conn.close()
 
-    def _handle_job_submission(self, conn: socket.socket) -> None:
-        """Handle a job submission request with streaming output."""
-        # Receive job data (length-prefixed)
-        length_bytes = self._recv_exactly(conn, 4)
+    def _recv_payload(self, conn: socket.socket) -> Optional[bytes]:
+        """Read a length-prefixed payload, refusing oversized ones."""
+        length_bytes = _recv_exactly(conn, 4)
         if not length_bytes:
-            return
+            return None
         length = int.from_bytes(length_bytes, "big")
+        if length > MAX_PAYLOAD_BYTES:
+            self._send_error(conn, f"Job payload too large ({length // (1024 * 1024)} MB, limit {MAX_PAYLOAD_BYTES // (1024 * 1024)} MB)")
+            return None
+        return _recv_exactly(conn, length)
 
-        # Sanity check on length
-        if length > 100 * 1024 * 1024:  # 100MB max
-            self._send_error(conn, "Job payload too large")
-            return
-
-        job_data = self._recv_exactly(conn, length)
+    def _handle_job_submission(self, conn: socket.socket) -> None:
+        """Accept a job, start it in the background, and stream it to this connection."""
+        job_data = self._recv_payload(conn)
         if not job_data:
             return
 
-        # Deserialize and verify job
         try:
             job = deserialize_job(job_data.decode(), self.config.group_secret)
-        except ValueError as e:
+        except (ValueError, KeyError) as e:
             self._send_error(conn, str(e))
             return
 
-        # Execute job with streaming output
-        result = self._execute_job_streaming(job, conn)
+        with self._lock:
+            if job.job_id in self._jobs:
+                self._send_error(conn, f"Job {job.job_id} already exists on this peer")
+                return
+            running = sum(1 for j in self._jobs.values() if not j.done)
+            if running >= max(1, self.config.max_concurrent_jobs):
+                self._send_error(conn, f"{self.config.name} is busy ({running} job(s) running). Try another peer or wait.")
+                return
+            state = RunningJob(job=job)
+            self._jobs[job.job_id] = state
+            now_busy = running + 1 >= max(1, self.config.max_concurrent_jobs)
 
-        # Send final result (message type 'R')
-        conn.sendall(b'R')
-        result_data = serialize_result(result).encode()
-        conn.sendall(len(result_data).to_bytes(4, "big"))
-        conn.sendall(result_data)
+        if now_busy and self.on_status_changed:
+            self.on_status_changed("busy")
+
+        threading.Thread(target=self._run_job, args=(state,), daemon=True).start()
+        self._stream_job(conn, state, offset=0)
+
+    def _handle_attach(self, conn: socket.socket) -> None:
+        """Re-attach to a running or recently finished job."""
+        payload_data = self._recv_payload(conn)
+        if not payload_data:
+            return
+        try:
+            payload = json.loads(payload_data.decode())
+            job_id = payload["job_id"]
+            requester = payload["requester"]
+            offset = max(0, int(payload.get("offset", 0)))
+            auth = payload["auth"]
+        except (ValueError, KeyError, TypeError):
+            self._send_error(conn, "Malformed attach request")
+            return
+
+        if not self._check_auth(job_id, auth):
+            self._send_error(conn, "Attach authentication failed")
+            return
+
+        with self._lock:
+            state = self._jobs.get(job_id)
+        if state is None:
+            self._send_error(conn, f"Job {job_id} not found on {self.config.name} (finished results are kept for {self.config.result_retention // 60} min)")
+            return
+        if requester != state.job.sender:
+            self._send_error(conn, "Only the job's sender can attach to it")
+            return
+
+        self._stream_job(conn, state, offset)
+
+    def _stream_job(self, conn: socket.socket, state: RunningJob, offset: int) -> None:
+        """Send a job's output from `offset`, keepalives while it's quiet, then its result.
+
+        Returns quietly if the client goes away; the job keeps running.
+        """
+        idx = offset
+        try:
+            while True:
+                with state.cond:
+                    if idx >= len(state.events) and not state.done:
+                        state.cond.wait(timeout=KEEPALIVE_INTERVAL)
+                    # Read together under the lock: if done, `pending` holds
+                    # every chunk produced before the result.
+                    pending = state.events[idx:]
+                    done = state.done
+
+                if pending:
+                    for kind, data in pending:
+                        conn.sendall(kind + len(data).to_bytes(4, "big") + data)
+                    idx += len(pending)
+                elif not done:
+                    conn.sendall(b'H')
+
+                if done:
+                    result_data = serialize_result(state.result).encode()
+                    conn.sendall(b'R' + len(result_data).to_bytes(4, "big") + result_data)
+                    return
+        except OSError:
+            return  # client disconnected; it can re-attach later
+
+    def _check_auth(self, subject: str, auth: dict) -> bool:
+        try:
+            timestamp = float(auth["timestamp"])
+            if abs(time.time() - timestamp) > AUTH_MAX_AGE:
+                return False
+            return verify_auth_hmac(subject, timestamp, auth["hmac"], self.config.group_secret)
+        except (KeyError, TypeError, ValueError):
+            return False
 
     def _handle_kill_request(self, conn: socket.socket) -> None:
         """Handle a kill request."""
-        # Receive kill payload (length-prefixed JSON)
-        length_bytes = self._recv_exactly(conn, 4)
-        if not length_bytes:
-            return
-        length = int.from_bytes(length_bytes, "big")
-
-        payload_data = self._recv_exactly(conn, length)
+        payload_data = self._recv_payload(conn)
         if not payload_data:
             return
 
         try:
             payload = json.loads(payload_data.decode())
             job_id = payload["job_id"]
-            requester = payload["requester"]  # Who's requesting the kill
-            auth_hmac = payload["auth"]["hmac"]
-            timestamp = payload["auth"]["timestamp"]
+            requester = payload["requester"]
 
-            # Verify auth (simple HMAC check)
-            from .jobs import verify_auth_hmac
-            if not verify_auth_hmac(job_id, timestamp, auth_hmac, self.config.group_secret):
-                conn.sendall(b'0')  # Auth failed
+            if not self._check_auth(job_id, payload["auth"]):
+                conn.sendall(b'0')
                 return
 
-            # Check timestamp freshness
-            if abs(time.time() - timestamp) > 300:
-                conn.sendall(b'0')  # Too old
-                return
-
-            # Check if requester is authorized to kill this job
-            # Only the original sender or the plug (local) can kill a job
             with self._lock:
-                running_job = self._running_jobs.get(job_id)
+                state = self._jobs.get(job_id)
 
-            if not running_job:
-                conn.sendall(b'0')  # Job not found
+            # Only the original sender can kill a job remotely
+            if not state or state.done or requester != state.job.sender:
+                conn.sendall(b'0')
                 return
 
-            original_sender = running_job.job.sender
-            if requester != original_sender:
-                conn.sendall(b'0')  # Not authorized
-                return
-
-            # Try to kill the job
             success = self._executor.kill_job(job_id)
             conn.sendall(b'1' if success else b'0')
 
@@ -222,63 +343,36 @@ class Worker:
 
     def _handle_list_request(self, conn: socket.socket) -> None:
         """Handle a list jobs request."""
-        # Receive auth payload
-        length_bytes = self._recv_exactly(conn, 4)
-        if not length_bytes:
-            return
-        length = int.from_bytes(length_bytes, "big")
-
-        payload_data = self._recv_exactly(conn, length)
+        payload_data = self._recv_payload(conn)
         if not payload_data:
             return
 
         try:
             payload = json.loads(payload_data.decode())
-            auth_hmac = payload["auth"]["hmac"]
-            timestamp = payload["auth"]["timestamp"]
-
-            # Verify auth
-            from .jobs import verify_auth_hmac
-            if not verify_auth_hmac("list", timestamp, auth_hmac, self.config.group_secret):
+            if not self._check_auth("list", payload["auth"]):
                 conn.sendall(b'0')
                 return
 
-            # Get running jobs
-            jobs_info = []
             with self._lock:
-                for job_id, running_job in self._running_jobs.items():
-                    jobs_info.append({
+                jobs_info = [
+                    {
                         "job_id": job_id,
-                        "sender": running_job.job.sender,
-                        "filename": running_job.job.filename,
-                        "start_time": running_job.start_time,
-                    })
+                        "sender": state.job.sender,
+                        "filename": state.job.filename,
+                        "start_time": state.start_time,
+                        "status": "finished" if state.done else "running",
+                    }
+                    for job_id, state in self._jobs.items()
+                ]
 
-            # Send response
             response = json.dumps({"jobs": jobs_info}).encode()
-            conn.sendall(b'1')  # Success
-            conn.sendall(len(response).to_bytes(4, "big"))
-            conn.sendall(response)
+            conn.sendall(b'1' + len(response).to_bytes(4, "big") + response)
 
         except Exception:
             conn.sendall(b'0')
 
-    def kill_job(self, job_id: str) -> bool:
-        """Kill a job running on this worker (local call)."""
-        return self._executor.kill_job(job_id)
-
-    def _recv_exactly(self, conn: socket.socket, n: int) -> Optional[bytes]:
-        """Receive exactly n bytes from socket."""
-        data = b""
-        while len(data) < n:
-            chunk = conn.recv(n - len(data))
-            if not chunk:
-                return None
-            data += chunk
-        return data
-
     def _send_error(self, conn: socket.socket, message: str) -> None:
-        """Send an error response."""
+        """Send an error as a final result message."""
         result = JobResult(
             job_id="error",
             exit_code=-1,
@@ -287,17 +381,16 @@ class Worker:
             error=message,
         )
         result_data = serialize_result(result).encode()
-        conn.sendall(len(result_data).to_bytes(4, "big"))
-        conn.sendall(result_data)
+        conn.sendall(b'R' + len(result_data).to_bytes(4, "big") + result_data)
 
-    def _execute_job_streaming(self, job: Job, conn: socket.socket) -> JobResult:
-        """Execute a job in a container with streaming output to connection."""
-        # Track running job
-        running_job = RunningJob(job=job)
-        with self._lock:
-            self._running_jobs[job.job_id] = running_job
+    # ------------------------------------------------------------------
+    # Execution
+    # ------------------------------------------------------------------
 
-        # Log job start to history (plug perspective)
+    def _run_job(self, state: RunningJob) -> None:
+        """Run a job to completion, independent of any client connection."""
+        job = state.job
+
         append_job_start(
             job_id=job.job_id,
             sender=job.sender,
@@ -309,49 +402,45 @@ class Worker:
             role="plug",
         )
 
-        # Notify status change
-        if self.on_status_changed:
-            self.on_status_changed("busy")
         if self.on_job_started:
             self.on_job_started(job)
 
-        def send_output_chunk(chunk: OutputChunk):
-            """Send an output chunk over the connection."""
-            try:
-                # Message type: 'O' for stdout, 'E' for stderr
-                msg_type = b'O' if chunk.stream == "stdout" else b'E'
-                data = chunk.data.encode("utf-8")
-                conn.sendall(msg_type)
-                conn.sendall(len(data).to_bytes(4, "big"))
-                conn.sendall(data)
-            except Exception:
-                pass  # Connection may be closed
+        def on_output(chunk: OutputChunk) -> None:
+            kind = b'O' if chunk.stream == "stdout" else b'E'
+            state.add_output(kind, chunk.data.encode("utf-8"))
 
-        result = None
         try:
-            # Execute in container with streaming
-            result = self._executor.execute_streaming(job, send_output_chunk)
-
-            # Log job completion to history
-            update_job_completion(
-                job_id=job.job_id,
-                exit_code=result.exit_code,
-                runtime_seconds=result.runtime_seconds,
-                error=result.error,
-                output_file_count=len(result.output_files),
+            result = self._executor.execute_streaming(job, on_output)
+        except Exception as e:
+            result = JobResult(
+                job_id=job.job_id, exit_code=-1, stdout="", stderr="", error=str(e)
             )
 
-            return result
-        finally:
-            # Remove from running jobs
-            with self._lock:
-                self._running_jobs.pop(job.job_id, None)
+        update_job_completion(
+            job_id=job.job_id,
+            exit_code=result.exit_code,
+            runtime_seconds=result.runtime_seconds,
+            error=result.error,
+            output_file_count=len(result.output_files),
+        )
 
-            # Notify completion
-            if self.on_job_completed and result:
-                self.on_job_completed(result)
+        state.finish(result)
 
-            # Update status if no more jobs
-            with self._lock:
-                if not self._running_jobs and self.on_status_changed:
-                    self.on_status_changed("idle")
+        if self.on_job_completed:
+            self.on_job_completed(result)
+
+        with self._lock:
+            running = sum(1 for j in self._jobs.values() if not j.done)
+        if running < max(1, self.config.max_concurrent_jobs) and self.on_status_changed:
+            self.on_status_changed("idle")
+
+
+def _recv_exactly(conn: socket.socket, n: int) -> Optional[bytes]:
+    """Receive exactly n bytes from socket."""
+    data = b""
+    while len(data) < n:
+        chunk = conn.recv(n - len(data))
+        if not chunk:
+            return None
+        data += chunk
+    return data
