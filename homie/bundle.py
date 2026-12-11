@@ -198,7 +198,7 @@ def read_requirements(root: Path) -> Optional[str]:
         try:
             import tomllib
         except ImportError:  # Python 3.10
-            return None
+            import tomli as tomllib
         try:
             deps = tomllib.loads(pyproject.read_text(encoding="utf-8")).get("project", {}).get("dependencies") or []
         except Exception:

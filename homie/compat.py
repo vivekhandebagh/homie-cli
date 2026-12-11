@@ -17,6 +17,21 @@ IS_MAC = sys.platform == "darwin"
 _WINDOWS_RESERVED = {"con", "prn", "aux", "nul"} | {f"com{i}" for i in range(1, 10)} | {f"lpt{i}" for i in range(1, 10)}
 
 
+def safe_console_output() -> None:
+    """Show unprintable characters as '?' instead of crashing.
+
+    When output goes to a pipe or file on Windows, Python encodes it as
+    cp1252, which has no emoji or box-drawing characters; printing one
+    raised UnicodeEncodeError and killed the command.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream is not None and stream.errors == "strict":
+                stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+
 def default_username() -> str:
     """Login name on any OS ($USER isn't set on Windows)."""
     try:

@@ -11,10 +11,14 @@ from rich.console import Console
 from typing import Optional
 
 from . import __version__
+from .compat import safe_console_output
 from .client import Client
 from .config import HomieConfig, get_or_create_config, homie_dir, save_config
 from .discovery import Discovery, Peer
 from .scheduler import PeerSource, read_peer_cache, static_peer_addresses
+
+safe_console_output()
+
 from .ui import (
     LiveDashboard,
     console,

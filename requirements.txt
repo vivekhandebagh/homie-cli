@@ -4,3 +4,4 @@ rich>=13.0
 docker>=7.0.0
 pyyaml>=6.0
 pathspec>=0.11
+tomli>=2.0; python_version < "3.11"

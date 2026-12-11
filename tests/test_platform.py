@@ -287,3 +287,14 @@ def test_config_file_is_utf8(homie_home):
 
     save_config(HomieConfig(name="Zoë 🏠"))
     assert load_config().name == "Zoë 🏠"
+
+
+def test_cli_survives_non_utf8_output(homie_home):
+    """Windows pipes are cp1252: printing emoji used to crash setup before it saved."""
+    env = dict(os.environ, PYTHONIOENCODING="cp1252", HOMIE_HOME=str(homie_home))
+    r = subprocess.run(
+        [sys.executable, "-m", "homie.cli", "setup", "--name", "x", "--secret", "y", "--yes"],
+        capture_output=True, env=env, timeout=120,
+    )
+    assert r.returncode == 0, r.stderr.decode("cp1252", "replace")
+    assert (homie_home / "config.yaml").exists()
