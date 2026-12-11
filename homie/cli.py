@@ -30,10 +30,19 @@ from .utils import get_local_ip
 from .worker import Worker
 
 
-@click.group()
+@click.group(context_settings={"help_option_names": ["-h", "--help"], "max_content_width": 100})
 @click.version_option(version=__version__)
 def cli():
-    """🏠 Homie Compute - P2P distributed compute for friends."""
+    """🏠 Homie: run your code on your friends' idle machines.
+
+    \b
+    Start here:
+      homie setup      set your name and group secret
+      homie up         share this machine (leave it running)
+      homie run x.py   run x.py on the best free machine
+
+    Run 'homie COMMAND --help' for a command's options and examples.
+    """
     pass
 
 
@@ -801,80 +810,74 @@ def whoami():
 
 
 @cli.command()
-@click.argument("ip")
-def add(ip: str):
-    """Add a peer by IP address (for networks that block broadcast)."""
+@click.argument("addresses", nargs=-1, required=True)
+def add(addresses: tuple):
+    """Reach peers directly: Tailscale/VPN IPs or names, or LAN IPs.
 
-    # Validate IP format (basic check)
-    parts = ip.split(".")
-    if len(parts) != 4:
-        console.print(f"[red]Invalid IP address: {ip}[/]")
-        sys.exit(1)
+    Use it when broadcast can't reach them (Tailscale, another network,
+    wifi that blocks it). Takes an IP, a host name such as a Tailscale
+    MagicDNS name, and optionally :PORT if they changed discovery_port.
+    Only one side needs to add the other, and adding anyone already in a
+    group connects you to the rest of it. Works while 'homie up' runs.
 
-    peers_file = homie_dir() / "peers"
-    peers_file.parent.mkdir(parents=True, exist_ok=True)
+    \b
+    Examples:
+      homie add 100.101.102.103
+      homie add bobs-pc            # Tailscale MagicDNS name
+      homie add 192.168.1.42 carol-laptop
+    """
+    import socket as _socket
+    from .discovery import parse_address, read_peers_file, write_peers_file
 
-    # Load existing peers
-    existing = []
-    if peers_file.exists():
-        existing = [p.strip() for p in peers_file.read_text().split("\n") if p.strip()]
-
-    if ip in existing:
-        console.print(f"[yellow]Peer {ip} already added[/]")
-    else:
-        existing.append(ip)
-        peers_file.write_text("\n".join(existing) + "\n")
-        console.print(f"[green]✓[/] Added peer: {ip}")
-        console.print()
-        console.print("[dim]This peer will now receive direct heartbeats.[/]")
-        console.print("[dim]Make sure they also run: homie add YOUR_IP[/]")
+    config = get_or_create_config()
+    entries = read_peers_file()
+    for entry in addresses:
+        try:
+            host, _port = parse_address(entry, config.discovery_port)
+        except ValueError as e:
+            console.print(f"[red]Can't add {entry}: {e}[/]")
+            sys.exit(1)
+        if entry in entries:
+            console.print(f"[yellow]{entry} is already added[/]")
+            continue
+        entries.append(entry)
+        try:
+            ip = _socket.gethostbyname(host)
+            where = f" ({ip})" if ip != host else ""
+            console.print(f"[green]✓[/] Added {entry}{where}")
+        except OSError:
+            console.print(f"[green]✓[/] Added {entry} [yellow](can't resolve it right now; "
+                          "is Tailscale connected?)[/]")
+    write_peers_file(entries)
+    console.print("[dim]Heartbeats now go to these addresses directly; they'll answer, "
+                  "and share the rest of their group. 'homie peers' shows who's reachable.[/]")
 
 
 @cli.command()
-@click.argument("ip")
-def remove(ip: str):
-    """Remove a direct peer by IP address."""
+@click.argument("address")
+def remove(address: str):
+    """Stop reaching a peer directly (undo 'homie add')."""
+    from .discovery import read_peers_file, write_peers_file
 
-    peers_file = homie_dir() / "peers"
-
-    if not peers_file.exists():
-        console.print(f"[yellow]No direct peers configured[/]")
+    entries = read_peers_file()
+    if address not in entries:
+        console.print(f"[yellow]{address} isn't in your direct peers[/] [dim](see 'homie list-direct')[/]")
         return
-
-    existing = [p.strip() for p in peers_file.read_text().split("\n") if p.strip()]
-
-    if ip in existing:
-        existing.remove(ip)
-        if existing:
-            peers_file.write_text("\n".join(existing) + "\n")
-        else:
-            peers_file.unlink()
-        console.print(f"[green]✓[/] Removed peer: {ip}")
-    else:
-        console.print(f"[yellow]Peer {ip} not in list[/]")
+    write_peers_file([e for e in entries if e != address])
+    console.print(f"[green]✓[/] Removed {address}")
 
 
 @cli.command("list-direct")
 def list_direct():
-    """List manually added peer IPs."""
+    """List addresses added with 'homie add'."""
+    from .discovery import read_peers_file
 
-    peers_file = homie_dir() / "peers"
-
-    if not peers_file.exists():
-        console.print("[dim]No direct peers configured[/]")
-        console.print()
-        console.print("Add a peer with: [bold]homie add <IP>[/]")
+    entries = read_peers_file()
+    if not entries:
+        console.print("[dim]No direct peers. Add one with: homie add <ip-or-name>[/]")
         return
-
-    existing = [p.strip() for p in peers_file.read_text().split("\n") if p.strip()]
-
-    if not existing:
-        console.print("[dim]No direct peers configured[/]")
-        return
-
-    console.print("[bold]Direct peers (bypass broadcast):[/]")
-    for ip in existing:
-        console.print(f"  {ip}")
+    for e in entries:
+        console.print(f"  {e}")
 
 
 @cli.command()
@@ -889,6 +892,7 @@ def list_direct():
 def history(limit: int, peer: str, role: str, failed: bool, success: bool, since: str, stats: bool, clear: bool):
     """Show job history.
 
+    \b
     Examples:
         homie history                    # Show last 20 jobs
         homie history -n 50              # Show last 50 jobs

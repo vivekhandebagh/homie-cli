@@ -24,7 +24,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install -e ".[dev]"
-      - run: python -m pytest -q tests/test_platform.py tests/test_units.py
+      - run: python -m pytest -q tests/test_platform.py tests/test_units.py tests/test_mesh.py
 
   e2e:
     # Needs Linux containers, which only the Linux runners have
@@ -77,7 +77,7 @@ jobs:
           $cfg = Get-Content "$HOME\.homie\config.yaml" -Raw
           if ($cfg -notmatch "group_secret: ci-secret" -or $cfg -notmatch "name: ci-box") { throw "setup didn't save the config: $cfg" }
           # Runners are admin, so the installer should have opened the firewall
-          if (-not (Get-NetFirewallRule -DisplayName "Homie worker" -ErrorAction SilentlyContinue)) { throw "firewall rule missing" }
+          foreach ($rule in @("Homie worker", "Homie worker Tailscale")) { if (-not (Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue)) { throw "firewall rule missing: $rule" } }
           homie doctor | Tee-Object -FilePath doctor.txt
           if (-not (Select-String -Path doctor.txt -Pattern "Python:" -Quiet)) { throw "doctor didn't run" }
           exit 0

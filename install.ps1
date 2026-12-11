@@ -159,23 +159,28 @@ function Install-Homie {
         }
     } catch { }
 
+    # LAN: private networks only. Tailscale: any profile (Windows often calls
+    # the Tailscale adapter Public), but only from Tailscale's own addresses.
+    $tailnet = "100.64.0.0/10"
     $rules = @(
-        @{ Name = "Homie discovery"; Protocol = "UDP"; Port = $DiscoveryPort },
-        @{ Name = "Homie worker";    Protocol = "TCP"; Port = $WorkerPort }
+        @{ Name = "Homie discovery";           Protocol = "UDP"; Port = $DiscoveryPort; Profile = "Private,Domain"; Remote = "Any" },
+        @{ Name = "Homie worker";              Protocol = "TCP"; Port = $WorkerPort;    Profile = "Private,Domain"; Remote = "Any" },
+        @{ Name = "Homie discovery Tailscale"; Protocol = "UDP"; Port = $DiscoveryPort; Profile = "Any";            Remote = $tailnet },
+        @{ Name = "Homie worker Tailscale";    Protocol = "TCP"; Port = $WorkerPort;    Profile = "Any";            Remote = $tailnet }
     )
     if ($isAdmin) {
         foreach ($r in $rules) {
             if (-not (Get-NetFirewallRule -DisplayName $r.Name -ErrorAction SilentlyContinue)) {
                 New-NetFirewallRule -DisplayName $r.Name -Direction Inbound -Protocol $r.Protocol `
-                    -LocalPort $r.Port -Action Allow -Profile Private,Domain | Out-Null
+                    -LocalPort $r.Port -Action Allow -Profile ($r.Profile -split ",") -RemoteAddress $r.Remote | Out-Null
             }
         }
-        Ok "Firewall open for homie on UDP $DiscoveryPort and TCP $WorkerPort (private networks only)"
+        Ok "Firewall open for homie on UDP $DiscoveryPort and TCP $WorkerPort (private networks, and Tailscale)"
     } elseif (-not (Get-NetFirewallRule -DisplayName "Homie*" -ErrorAction SilentlyContinue)) {
         Warn "Firewall ports not opened (needs admin). Friends may not see this PC until you do."
         Dim  "Either re-run this installer in an admin PowerShell, or run there:"
         foreach ($r in $rules) {
-            Dim "New-NetFirewallRule -DisplayName '$($r.Name)' -Direction Inbound -Protocol $($r.Protocol) -LocalPort $($r.Port) -Action Allow -Profile Private,Domain"
+            Dim "New-NetFirewallRule -DisplayName '$($r.Name)' -Direction Inbound -Protocol $($r.Protocol) -LocalPort $($r.Port) -Action Allow -Profile $($r.Profile) -RemoteAddress $($r.Remote)"
         }
         Dim  "(Or click 'Allow' when Windows asks the first time you run 'homie up'.)"
     }

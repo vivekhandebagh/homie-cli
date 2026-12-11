@@ -200,6 +200,57 @@ def check_ports(cfg) -> list[Check]:
     return checks
 
 
+def tailscale_ips() -> list[str]:
+    """This machine's Tailscale addresses (100.64.0.0/10), if it's on a tailnet."""
+    try:
+        import psutil
+        net = ipaddress.ip_network("100.64.0.0/10")
+        return sorted({a.address for addrs in psutil.net_if_addrs().values() for a in addrs
+                       if a.family == socket.AF_INET and ipaddress.ip_address(a.address) in net})
+    except Exception:
+        return []
+
+
+def check_remote() -> list[Check]:
+    """Tailscale and direct peers (homie add)."""
+    from .discovery import read_peers_file
+
+    checks = []
+    direct = read_peers_file()
+    ts = tailscale_ips()
+    if ts:
+        name = ""
+        r = _run(["tailscale", "status", "--self", "--json"]) if shutil.which("tailscale") else None
+        if r and r.returncode == 0:
+            try:
+                import json
+                name = json.loads(r.stdout).get("Self", {}).get("DNSName", "").rstrip(".")
+            except ValueError:
+                pass
+        me = name.split(".")[0] if name else ts[0]
+        detail = f"{ts[0]}" + (f" ({name})" if name else "")
+        if direct:
+            checks.append(Check(OK, "Tailscale", f"{detail}; direct peers: {', '.join(direct)}"))
+        else:
+            checks.append(Check(
+                INFO, "Tailscale", f"{detail}; no direct peers yet",
+                f"Friends on your tailnet can join with: homie add {me}\n"
+                "Or add one of them: homie add <their tailscale name or 100.x ip>",
+            ))
+        if IS_WINDOWS:
+            rule = _powershell("(Get-NetFirewallRule -DisplayName 'Homie*Tailscale' -ErrorAction SilentlyContinue | Measure-Object).Count")
+            if rule is not None and rule.strip() in ("", "0"):
+                checks.append(Check(
+                    WARN, "Tailscale firewall", "Windows may treat Tailscale as a Public network and block homie on it",
+                    "Re-run install.ps1 as administrator, or in an admin PowerShell:\n"
+                    "New-NetFirewallRule -DisplayName 'Homie discovery Tailscale' -Direction Inbound -Protocol UDP -LocalPort 5555 -Action Allow -Profile Any -RemoteAddress 100.64.0.0/10\n"
+                    "New-NetFirewallRule -DisplayName 'Homie worker Tailscale' -Direction Inbound -Protocol TCP -LocalPort 5556 -Action Allow -Profile Any -RemoteAddress 100.64.0.0/10",
+                ))
+    elif direct:
+        checks.append(Check(OK, "Direct peers", ", ".join(direct)))
+    return checks
+
+
 def check_network() -> list[Check]:
     ip = get_local_ip()
     try:
@@ -209,8 +260,6 @@ def check_network() -> list[Check]:
     if addr is None or addr.is_loopback:
         return [Check(WARN, "Network", "no network address found",
                       "Connect to the same wifi as your friends. If that network has no internet, add friends by IP: homie add <ip>")]
-    if addr in ipaddress.ip_network("100.64.0.0/10"):
-        return [Check(OK, "Network", f"{ip} (Tailscale); add friends with: homie add <their tailscale ip>")]
     return [Check(OK, "Network", f"{ip}")]
 
 
@@ -288,5 +337,6 @@ def run_checks() -> list[Check]:
     checks += check_gpu(cfg, client)
     checks += check_ports(cfg)
     checks += check_network()
+    checks += check_remote()
     checks += check_firewall(cfg)
     return checks
