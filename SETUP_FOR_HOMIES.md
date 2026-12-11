@@ -1,184 +1,88 @@
-# 🏠 Join the Homie Network!
+# Setting up Homie (macOS, Windows, Linux)
 
-Hey! You've been invited to join a peer-to-peer compute network. This lets us share our machines' computing power with each other.
+About 5 minutes. You need the group secret from whoever started your group,
+unless that's you, in which case setup makes one for you to share.
 
-**Time to setup: ~5 minutes**
+## 1. Install Docker Desktop
 
----
+Only needed to **share** your machine. You can send jobs without it.
 
-## Step 1: Install Docker
+- Download: https://www.docker.com/products/docker-desktop/
+- Open it and wait until it says it's running.
+- **Windows:** the installer sets up WSL2 if needed (it may ask you to restart). Keep the default *Linux containers* mode.
+- **Linux:** Docker Engine works too; add yourself to the `docker` group.
 
-We need Docker to run jobs safely. Install it:
+## 2. Install homie
 
-### macOS
+**macOS / Linux** (Terminal):
 ```bash
-# Option A: Download Docker Desktop
-# https://www.docker.com/products/docker-desktop/
-
-# Option B: Use Homebrew
-brew install --cask docker
+curl -fsSL https://raw.githubusercontent.com/vivekhandebagh/homie-cli/shabd-main/install.sh | bash -s -- --secret YOUR_GROUP_SECRET
 ```
 
-Then **open Docker Desktop** and let it start up (you'll see a whale icon in your menu bar).
-
-### Linux (Ubuntu/Debian)
-```bash
-curl -fsSL https://get.docker.com | sh
-sudo usermod -aG docker $USER
-# Log out and back in, then:
-docker run hello-world  # Test it works
+**Windows** (PowerShell; right-click it and choose *Run as administrator* so it can open the firewall ports):
+```powershell
+$env:HOMIE_SECRET = "YOUR_GROUP_SECRET"; irm https://raw.githubusercontent.com/vivekhandebagh/homie-cli/shabd-main/install.ps1 | iex
 ```
 
-### Windows
-Download Docker Desktop from https://www.docker.com/products/docker-desktop/
+Leave out the secret (`| bash` on its own, or skip the `$env:` part) to have
+setup ask for it, or make a new one if you're first.
 
----
+What the installer does:
+- Installs `homie` in its own environment with `uv`, `pipx`, or a private
+  virtualenv, so your system Python is untouched. If you don't have Python
+  3.10+, it installs `uv`, which brings its own.
+- Puts the `homie` command on your PATH. **Open a new terminal afterwards.**
+- **Windows, as administrator:** opens UDP 5555 and TCP 5556 in the firewall
+  (private networks only), and switches a *Public* wifi profile to *Private*.
+- Runs `homie setup`, then `homie doctor`.
 
-## Step 2: Get the Code
-
-```bash
-# Clone the repo (or download the zip)
-git clone <REPO_URL>
-cd homie_cli
-
-# Install dependencies
-pip install -e .
-```
-
----
-
-## Step 3: Setup Homie
-
-Run the setup wizard:
+## 3. Check and start
 
 ```bash
-homie setup
+homie doctor   # everything should be ✓ or ·; follow the → hints for the rest
+homie up       # share this machine; leave it running
+homie peers    # in another terminal: see who's online
 ```
 
-It will ask for:
-1. **Your name** - Pick something your friends will recognize (like "raj" or "mike")
-2. **Group secret** - Use this: `YOUR_GROUP_SECRET_HERE`
-
-> ⚠️ **Important**: Use the EXACT group secret above. Everyone needs the same secret to connect!
-
----
-
-## Step 4: Start the Daemon
-
+Quick test from any machine:
 ```bash
-homie up
+echo "print('hello from a homie')" > hello.py
+homie run hello.py
 ```
-
-You should see:
-```
-╭──────────────────────────────────────╮
-│  🏠 HOMIE COMPUTE                    │
-│  Name: your-name                     │
-│  IP: 192.168.x.x                     │
-│  ...                                 │
-╰──────────────────────────────────────╯
-  ✓ Docker sandbox ready
-  ✓ Discovery broadcasting
-  ✓ Worker listening
-
-Waiting for homies...
-```
-
----
-
-## Step 5: Verify It Works
-
-Open another terminal and run:
-
-```bash
-homie peers
-```
-
-You should see other people who are online:
-```
-╭────────────────────────────────────────────────────╮
-│               🏠 HOMIES ON NETWORK                 │
-├──────────┬──────────────┬───────┬────────┬────────┤
-│ NAME     │ IP           │ CPU   │ RAM    │ GPU    │
-├──────────┼──────────────┼───────┼────────┼────────┤
-│ vivek    │ 192.168.1.42 │ 23%   │ 8.2 GB │ -      │
-╰──────────┴──────────────┴───────┴────────┴────────╯
-```
-
----
-
-## You're Done! 🎉
-
-### Running a Job
-
-Create a simple test script:
-```python
-# test.py
-print("Hello from a homie's machine!")
-import socket
-print(f"Running on: {socket.gethostname()}")
-```
-
-Then run it on someone else's machine:
-```bash
-homie run test.py
-```
-
-### Run on a Specific Person
-```bash
-homie run -n vivek test.py
-```
-
-### Run with GPU
-```bash
-homie run --gpu train.py
-```
-
-### Include Extra Files
-```bash
-homie run -f data.csv -f config.json train.py
-```
-
----
 
 ## Troubleshooting
 
-### "No homies found on the network"
-- Make sure you're on the same WiFi as everyone else
-- Check that others have `homie up` running
-- Verify you're using the same group secret
+`homie doctor` checks most of these for you and prints the fix.
 
-### "Docker not available"
-- Make sure Docker Desktop is running (look for whale icon)
-- Try: `docker run hello-world` to test Docker
+**Nobody shows up in `homie peers`**
+- Everyone must be on the same wifi (or the same Tailscale network, see REMOTE_SETUP.md) with the same secret.
+- **macOS:** allow *Local Network* access for your terminal app when asked, or in System Settings → Privacy & Security → Local Network. Also click *Allow* when the firewall asks whether Python may accept incoming connections.
+- **Windows:** the wifi must be a *Private* network (Settings → Network & internet → Wi-Fi → your network), and the firewall must allow homie: click *Allow* on the first-run prompt, or re-run the installer as administrator.
+- Guest, campus and hotel wifi often block devices from talking to each other. Add each other by IP instead (`homie add 192.168.1.42`), or use Tailscale.
 
-### Jobs failing
-- The peer needs Docker running too
-- Check that the script doesn't need network access (it's disabled for security)
+**Docker shows as unavailable**
+- Make sure Docker Desktop is running.
+- Homie finds Docker the same way the `docker` command does (Docker Desktop, colima, OrbStack, Rancher Desktop), so if `docker ps` works, homie should too.
+- **Windows:** if `homie doctor` says *Windows containers*, right-click the Docker tray icon → *Switch to Linux containers*.
 
-### Can't find each other
-- Some corporate/school networks block UDP broadcast
-- Try a mobile hotspot as a workaround
+**`homie: command not found`**
+- Open a new terminal. If it's still missing, `homie doctor` (run with its full path, which the installer printed) shows the folder to add to PATH.
 
----
+**GPU not used**
+- NVIDIA: `homie doctor` should say the GPU is usable from Docker. On Linux that needs the NVIDIA Container Toolkit; on Windows a current NVIDIA driver plus Docker Desktop's WSL2 backend.
+- Apple Silicon: Docker can't reach Apple GPUs. To share yours with friends you trust, run `homie config --allow-native`; those jobs then run without the Docker sandbox.
 
-## Keep It Running
+**Sharing your own Docker image** (`--image`)
+- If you build on an Apple Silicon Mac, friends on regular Windows or Linux PCs can't run it ("exec format error"). Build for both:
+  `docker buildx build --platform linux/amd64,linux/arm64 -t you/image:tag --push .`
+- Usually you don't need your own image: homie installs your `requirements.txt` on each peer.
 
-Leave `homie up` running in a terminal while you're on the network. Your idle machine can help your friends run their code!
+**Shell scripts fail with `$'\r': command not found`**
+- The `.sh` file has Windows line endings. Save it with LF endings, or add `*.sh text eol=lf` to your project's `.gitattributes`.
 
----
+**Stopping jobs cleanly on Windows native runs**
+- Docker jobs get `SIGTERM` on every OS. A native run on a Windows peer gets Ctrl+Break instead, which Python sees as `signal.SIGBREAK`. Handle both if you checkpoint on shutdown.
 
-## Commands Reference
+## Updating
 
-| Command | What it does |
-|---------|--------------|
-| `homie up` | Start sharing your machine |
-| `homie peers` | See who's online |
-| `homie run script.py` | Run code on a friend's machine |
-| `homie run --gpu script.py` | Run on a machine with GPU |
-| `homie config` | See your settings |
-| `homie whoami` | See your name and IP |
-
----
-
-Questions? Ask in the group chat!
+Run the install command again. Your settings in `~/.homie` are kept.

@@ -8,15 +8,21 @@ sense between people who trust each other's code.
 
 import codecs
 import os
-import signal
 import subprocess
 import threading
 from typing import Callable, Optional
 
+from .compat import ask_to_stop, kill_tree, new_group_kwargs
 from .container import Execution
 
 # Passed through from the worker's environment; everything else is dropped
-_KEEP_ENV = ("PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "SYSTEMROOT", "USER", "LOGNAME")
+_KEEP_ENV = (
+    "PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "USER", "LOGNAME",
+    # Windows needs these for Python, sockets and temp files to work at all
+    "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP",
+    "USERNAME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA",
+    "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+)
 
 
 class NativeExecutor:
@@ -52,7 +58,7 @@ class NativeExecutor:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            start_new_session=True,  # own process group, so stop() reaches child processes too
+            **new_group_kwargs(),  # own process group, so stop() reaches child processes too
         )
         with self._lock:
             self._procs[job_id] = proc
@@ -79,7 +85,7 @@ class NativeExecutor:
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
-            self._signal(proc, signal.SIGKILL)
+            kill_tree(proc)
             proc.wait()
         finally:
             with self._lock:
@@ -90,26 +96,16 @@ class NativeExecutor:
         # Report signals like Docker does (128 + signal number)
         return Execution(exit_code=128 - code if code < 0 else code, timed_out=timed_out)
 
-    @staticmethod
-    def _signal(proc: subprocess.Popen, sig) -> None:
-        try:
-            os.killpg(proc.pid, sig)
-        except (ProcessLookupError, PermissionError, OSError):
-            try:
-                proc.send_signal(sig)
-            except Exception:
-                pass
-
     def stop(self, job_id: str, grace: int) -> bool:
         with self._lock:
             proc = self._procs.get(job_id)
         if proc is None:
             return False
-        self._signal(proc, signal.SIGTERM)
+        ask_to_stop(proc)
         try:
             proc.wait(timeout=grace)
         except subprocess.TimeoutExpired:
-            self._signal(proc, signal.SIGKILL)
+            kill_tree(proc)
         return True
 
     def kill_job(self, job_id: str) -> bool:
@@ -117,5 +113,5 @@ class NativeExecutor:
             proc = self._procs.get(job_id)
         if proc is None:
             return False
-        self._signal(proc, signal.SIGKILL)
+        kill_tree(proc)
         return True

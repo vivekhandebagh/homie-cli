@@ -188,7 +188,7 @@ def read_requirements(root: Path) -> Optional[str]:
     req = root / "requirements.txt"
     if req.is_file():
         lines = []
-        for line in req.read_text().splitlines():
+        for line in req.read_text(encoding="utf-8", errors="replace").splitlines():
             s = line.split("#", 1)[0].strip()
             if s:
                 lines.append(s)
@@ -200,7 +200,7 @@ def read_requirements(root: Path) -> Optional[str]:
         except ImportError:  # Python 3.10
             return None
         try:
-            deps = tomllib.loads(pyproject.read_text()).get("project", {}).get("dependencies") or []
+            deps = tomllib.loads(pyproject.read_text(encoding="utf-8")).get("project", {}).get("dependencies") or []
         except Exception:
             return None
         deps = [d.strip() for d in deps if isinstance(d, str) and d.strip()]

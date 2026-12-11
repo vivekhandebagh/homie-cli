@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
+from .compat import rmtree
 from .blobs import BlobStore
 from .bundle import hashes_id
 from .config import HomieConfig, homie_dir
@@ -54,7 +55,7 @@ def ensure_dataset(store: BlobStore, data_id: str, manifest: dict[str, str]) -> 
             os.utime(ready)
             return root
         tmp = root.with_name(f".{data_id}.tmp")
-        shutil.rmtree(tmp, ignore_errors=True)
+        rmtree(tmp)
         tmp.mkdir(parents=True)
         for rel, h in manifest.items():
             store.link_out(h, tmp / rel)
@@ -62,7 +63,7 @@ def ensure_dataset(store: BlobStore, data_id: str, manifest: dict[str, str]) -> 
             for d in dirnames:
                 os.chmod(os.path.join(dirpath, d), 0o755)
         os.chmod(tmp, 0o755)
-        shutil.rmtree(root, ignore_errors=True)
+        rmtree(root)
         os.replace(tmp, root)
         ready.touch()
         return root
@@ -80,7 +81,7 @@ def prune_datasets(max_age_days: float = 7.0) -> None:
         try:
             if not ready.exists() or ready.stat().st_mtime < cutoff:
                 ready.unlink(missing_ok=True)
-                shutil.rmtree(p, ignore_errors=True)
+                rmtree(p)
         except OSError:
             pass
 
@@ -206,7 +207,7 @@ class JobRunner:
     def run(self, job: Job, emit: Emit, stop_reason: Callable[[], Optional[str]], servable: set) -> JobResult:
         start = time.time()
         jobdir = homie_dir() / "jobs" / job.job_id
-        shutil.rmtree(jobdir, ignore_errors=True)
+        rmtree(jobdir)
         workspace = jobdir / "work"
         ckpt_dir = jobdir / "checkpoints"
         home = jobdir / "home"
@@ -369,7 +370,7 @@ class JobRunner:
             return fail(ErrorCode.INTERNAL, f"{name}: {e}")
         finally:
             stop_watch.set()
-            shutil.rmtree(jobdir, ignore_errors=True)
+            rmtree(jobdir)
 
     def _stopped(self, job, reason, start, outputs, checkpoints, exit_code=-1) -> JobResult:
         if reason == "preempted":

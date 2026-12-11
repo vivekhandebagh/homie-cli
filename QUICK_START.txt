@@ -1,40 +1,23 @@
-🏠 HOMIE COMPUTE - QUICK START
-==============================
+HOMIE COMPUTE - QUICK START
+===========================
 
-Share computing power with friends on the same network!
-
-SETUP (5 min)
--------------
-
-1. Install Docker Desktop:
+1. Install Docker Desktop and open it (only needed to share your machine):
    https://www.docker.com/products/docker-desktop/
-   (Open it after installing - wait for whale icon)
 
-2. Run these commands:
+2. Install homie
 
-   git clone <REPO_URL>
-   cd homie_cli
-   pip install -e .
-   homie setup
+   Mac / Linux (Terminal):
+     curl -fsSL https://raw.githubusercontent.com/vivekhandebagh/homie-cli/shabd-main/install.sh | bash -s -- --secret YOUR_GROUP_SECRET
 
-3. When asked for "Group secret", enter:
+   Windows (PowerShell, Run as administrator):
+     $env:HOMIE_SECRET = "YOUR_GROUP_SECRET"; irm https://raw.githubusercontent.com/vivekhandebagh/homie-cli/shabd-main/install.ps1 | iex
 
-   >>> YOUR_SECRET_HERE <<<
+3. Open a new terminal, then:
 
-4. Start sharing:
+   homie doctor           check everything works (and how to fix what doesn't)
+   homie up               share this machine (leave it running)
+   homie peers            see who's online
+   homie run script.py    run on the best free machine
+   homie run --gpu train.py
 
-   homie up
-
-
-USE IT
-------
-
-See who's online:      homie peers
-Run your code:         homie run script.py
-Run on GPU:            homie run --gpu train.py
-Run on specific peer:  homie run -n raj script.py
-
-
-THAT'S IT! 🎉
-
-Leave "homie up" running to share your machine with the group.
+Full guide: SETUP_FOR_HOMIES.md

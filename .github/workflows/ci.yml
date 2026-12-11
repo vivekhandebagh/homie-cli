@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main, shabd-main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  tests:
+    name: tests (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.11"]
+        include:
+          - os: ubuntu-latest
+            python: "3.10"   # oldest supported
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install -e ".[dev]"
+      - run: python -m pytest -q tests/test_platform.py tests/test_units.py
+
+  e2e:
+    # Needs Linux containers, which only the Linux runners have
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -e ".[dev]"
+      - run: python -m pytest -q tests/test_e2e.py
+
+  install:
+    # Runs the real installers against this checkout, the way friends would
+    name: install (${{ matrix.os }}, ${{ matrix.with }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        with: [default, uv]
+    steps:
+      - uses: actions/checkout@v4
+      - if: matrix.with == 'uv'
+        uses: astral-sh/setup-uv@v5
+
+      - name: install.sh
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          HOMIE_SOURCE="$GITHUB_WORKSPACE" bash install.sh --secret ci-secret --name ci-box </dev/null
+          export PATH="$HOME/.local/bin:$PATH"
+          homie --version
+          grep -q "group_secret: ci-secret" ~/.homie/config.yaml
+          grep -q "name: ci-box" ~/.homie/config.yaml
+          homie doctor | tee doctor.txt || true
+          grep -q "Python:" doctor.txt
+
+      - name: install.ps1 (Windows PowerShell 5.1, as friends run it)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $env:HOMIE_SOURCE = $env:GITHUB_WORKSPACE
+          $env:HOMIE_SECRET = "ci-secret"
+          $env:HOMIE_NAME = "ci-box"
+          Get-Content install.ps1 -Raw | Invoke-Expression
+          homie --version
+          if ($LASTEXITCODE -ne 0) { throw "homie not runnable" }
+          $cfg = Get-Content "$HOME\.homie\config.yaml" -Raw
+          if ($cfg -notmatch "group_secret: ci-secret" -or $cfg -notmatch "name: ci-box") { throw "setup didn't save the config: $cfg" }
+          # Runners are admin, so the installer should have opened the firewall
+          if (-not (Get-NetFirewallRule -DisplayName "Homie worker" -ErrorAction SilentlyContinue)) { throw "firewall rule missing" }
+          homie doctor | Tee-Object -FilePath doctor.txt
+          if (-not (Select-String -Path doctor.txt -Pattern "Python:" -Quiet)) { throw "doctor didn't run" }
+          exit 0

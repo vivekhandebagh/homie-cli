@@ -1,64 +1,31 @@
-# Copy-paste this message to your friends:
+# Message to send your friends
+
+Replace `YOUR_GROUP_SECRET` with your group's secret (`homie whoami` doesn't
+show it; it's `group_secret` in `~/.homie/config.yaml`). Send the secret
+privately: anyone with it can run code on the group's machines.
 
 ---
 
-## 🏠 Join My Compute Network!
+**Join my homie compute group** 🏠
 
-Hey! I set up a P2P compute sharing thing. We can run code on each other's machines when we need more power.
+We can run code on each other's machines when one of us needs more power (or a GPU).
 
-### Setup (5 min):
+1. Install Docker Desktop and open it: https://www.docker.com/products/docker-desktop/
+   (only needed to share your machine; you can send jobs without it)
 
-**1. Make sure Docker is running**
-   - Download: https://docker.com/products/docker-desktop
-   - Open it and wait for the whale icon
+2. Install homie.
 
-**2. Install Homie:**
-```bash
-git clone https://github.com/YOUR_USERNAME/homie_cli.git
-cd homie_cli
-pip install -e .
-```
+   Mac/Linux, in Terminal:
+   ```
+   curl -fsSL https://raw.githubusercontent.com/vivekhandebagh/homie-cli/shabd-main/install.sh | bash -s -- --secret YOUR_GROUP_SECRET
+   ```
 
-**3. Configure with our group secret:**
-```bash
-homie setup
-```
-- Enter your name (something I'll recognize)
-- For group secret, use: `JXb_93AK00fHAbeCpC5Tyg`
+   Windows, in PowerShell (*Run as administrator*):
+   ```
+   $env:HOMIE_SECRET = "YOUR_GROUP_SECRET"; irm https://raw.githubusercontent.com/vivekhandebagh/homie-cli/shabd-main/install.ps1 | iex
+   ```
 
-**4. Start sharing:**
-```bash
-homie up
-```
+3. Open a new terminal and run `homie up`. Leave it running to share your machine.
 
-### That's it!
-
-Once you're running `homie up`, I'll be able to see you with `homie peers` and we can run code on each other's machines.
-
-**Quick test:**
-```bash
-# See who's online
-homie peers
-
-# Run a test script on someone's machine
-echo "print('Hello from a homie!')" > test.py
-homie run test.py
-```
-
-Leave `homie up` running while you're on the network!
-
----
-
-# For yourself (don't send this part):
-
-Your group secret is: `JXb_93AK00fHAbeCpC5Tyg`
-
-To start your daemon:
-```bash
-homie up
-```
-
-To see connected peers:
-```bash
-homie peers
-```
+If something's off, run `homie doctor`: it says what's wrong and how to fix it.
+Full guide: https://github.com/vivekhandebagh/homie-cli/blob/shabd-main/SETUP_FOR_HOMIES.md

@@ -24,12 +24,21 @@ You and your friends are on the same wifi. Each person has a laptop/desktop with
 
 ## Quick Start
 
+**macOS / Linux:**
 ```bash
-# Install
-pip install -e .
+curl -fsSL https://raw.githubusercontent.com/vivekhandebagh/homie-cli/shabd-main/install.sh | bash -s -- --secret YOUR_GROUP_SECRET
+```
 
-# Setup (first time only)
-homie setup
+**Windows (PowerShell; run it as administrator to also open the firewall ports):**
+```powershell
+$env:HOMIE_SECRET = "YOUR_GROUP_SECRET"; irm https://raw.githubusercontent.com/vivekhandebagh/homie-cli/shabd-main/install.ps1 | iex
+```
+
+Leave out the secret if you're the first in your group: setup makes one for you to share. The installer puts `homie` in its own environment, runs `homie setup`, and then `homie doctor`, which checks Docker, GPUs, ports and firewall and says how to fix anything that's off. Full walkthrough: [SETUP_FOR_HOMIES.md](SETUP_FOR_HOMIES.md).
+
+```bash
+# Check this machine (any time something seems off)
+homie doctor
 
 # Start the daemon
 homie up
@@ -55,6 +64,8 @@ homie run --gpu train.py --epochs 10
 
 | Command | Description |
 |---------|-------------|
+| `homie setup` | Set your name and group secret (keeps other settings) |
+| `homie doctor` | Check Docker, GPU, ports, firewall; shows how to fix problems |
 | `homie up` | Start daemon (discovery + worker) with live dashboard |
 | `homie serve` | Same without the dashboard (servers, cloud GPUs, systemd) |
 | `homie peers` | List peers, their GPUs and what they accept |
@@ -106,9 +117,12 @@ Saved: model.pt, metrics.json
 
 ## Requirements
 
-- Python 3.10+
-- Docker (for running jobs securely)
+- macOS, Windows 10/11 or Linux
+- Python 3.10+ (the installer gets one through [uv](https://docs.astral.sh/uv/) if you don't have it)
+- Docker Desktop to share your machine (not needed just to send jobs). On Windows it must be in Linux-container mode, which is the default.
 - Same local network as your friends, or a VPN like Tailscale (see REMOTE_SETUP.md)
+
+To develop on homie itself: `git clone`, then `uv venv && uv pip install -e ".[dev]"` (or `python -m venv .venv` and `pip install -e ".[dev]"`).
 
 ## How It Works
 
@@ -238,13 +252,9 @@ homie config
 
 After changing settings, restart `homie up` for them to take effect.
 
-### Docker Not Detected (macOS)
+### Troubleshooting
 
-If `homie up` says Docker isn't available while Docker Desktop is running, the Docker Python library is probably looking for `/var/run/docker.sock`, which newer Docker Desktop installs don't create. Either enable "Allow the default Docker socket" in Docker Desktop's advanced settings, or add this to your shell profile:
-
-```bash
-export DOCKER_HOST=unix://$HOME/.docker/run/docker.sock
-```
+Start with `homie doctor`: it checks Python, Docker (including Windows-container mode), GPU access, ports, the macOS and Windows firewalls, and Windows' Public/Private network setting, and prints the command that fixes each problem. Common ones are covered in [SETUP_FOR_HOMIES.md](SETUP_FOR_HOMIES.md#troubleshooting).
 
 ### Network Troubleshooting
 

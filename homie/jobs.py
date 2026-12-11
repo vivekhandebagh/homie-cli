@@ -11,6 +11,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Optional
 
+from .compat import IS_WINDOWS, windows_unsafe_part
+
 from .protocol import is_hash
 
 RUNTIMES = ("docker", "native")
@@ -32,6 +34,9 @@ def safe_relpath(name: str) -> str:
     norm = os.path.normpath(name)
     if os.path.isabs(norm) or norm == "." or norm.split(os.sep)[0] == "..":
         raise ValueError(f"Invalid file path in job: {name!r}")
+    if IS_WINDOWS and any(windows_unsafe_part(p) for p in norm.split(os.sep)):
+        # "D:x" would land on another drive, "nul" is a device, "a." overwrites "a"
+        raise ValueError(f"File path can't be used on Windows: {name!r}")
     return norm.replace(os.sep, "/")
 
 

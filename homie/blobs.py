@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
+from .compat import force_unlink
 from .protocol import CHUNK, is_hash, sha256_file
 
 
@@ -58,6 +59,10 @@ class BlobStore:
         dest = self.path(h)
         dest.parent.mkdir(exist_ok=True)
         os.chmod(tmp, 0o444)  # blobs are shared (hard-linked into datasets): never edited in place
+        if dest.exists():
+            # Same hash, same bytes; and Windows can't replace a read-only file
+            force_unlink(tmp)
+            return
         os.replace(tmp, dest)
 
     def put_stream(self, expected: str, size: int, read: Callable[[int], Optional[bytes]]) -> bool:
@@ -87,7 +92,7 @@ class BlobStore:
             return True
         finally:
             if os.path.exists(tmp):
-                os.unlink(tmp)
+                force_unlink(tmp)
 
     def put_file(self, src, known_hash: Optional[str] = None, root=None) -> tuple[str, int]:
         """Copy a file into the store; returns (hash, size).
@@ -115,7 +120,7 @@ class BlobStore:
             return h, size
         finally:
             if os.path.exists(tmp):
-                os.unlink(tmp)
+                force_unlink(tmp)
 
     def copy_out(self, h: str, dest, mode: int = 0o644) -> None:
         """Write a blob to dest (a real copy, which may then be edited)."""
@@ -173,7 +178,7 @@ class BlobStore:
                 if f.name in keep:
                     continue
                 try:
-                    f.unlink()
+                    force_unlink(f)  # blobs are read-only, which Windows won't delete
                     freed += size
                 except OSError:
                     pass

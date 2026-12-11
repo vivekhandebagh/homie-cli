@@ -8,6 +8,8 @@ from pathlib import Path
 
 import yaml
 
+from .compat import default_username
+
 
 def homie_dir() -> Path:
     """Folder holding config, caches, runs and history.
@@ -27,7 +29,7 @@ def config_file() -> Path:
 class HomieConfig:
     """Configuration for a Homie node."""
 
-    name: str = field(default_factory=lambda: os.environ.get("USER", "homie"))
+    name: str = field(default_factory=default_username)
     discovery_port: int = 5555
     worker_port: int = 5556
     group_secret: str = field(default_factory=lambda: secrets.token_urlsafe(16))
@@ -72,7 +74,7 @@ def load_config() -> HomieConfig:
     """Load configuration from file, or create default."""
     path = config_file()
     if path.exists():
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             data = yaml.safe_load(f) or {}
         # Ignore fields from older or newer versions
         return HomieConfig(**{k: v for k, v in data.items() if k in _FIELDS})
@@ -83,8 +85,8 @@ def save_config(config: HomieConfig) -> None:
     """Save configuration to file."""
     ensure_homie_dir()
     path = config_file()
-    with open(path, "w") as f:
-        yaml.dump(dataclasses.asdict(config), f, default_flow_style=False)
+    with open(path, "w", encoding="utf-8") as f:
+        yaml.dump(dataclasses.asdict(config), f, default_flow_style=False, allow_unicode=True)
     os.chmod(path, 0o600)  # holds the group secret
 
 

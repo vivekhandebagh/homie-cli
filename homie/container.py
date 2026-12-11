@@ -78,7 +78,8 @@ class ContainerExecutor:
     def client(self) -> docker.DockerClient:
         """Lazy-load Docker client."""
         if self._client is None:
-            self._client = docker.from_env()
+            from .compat import connect_docker
+            self._client = connect_docker()
         return self._client
 
     def is_available(self) -> bool:

@@ -20,6 +20,7 @@ import traceback
 from pathlib import Path
 from typing import Optional
 
+from .compat import force_unlink
 from .blobs import BlobStore
 from .bundle import SKIP_DIRS, human_bytes
 from .client import Client, ConnectionLost, PeerError, describe_connect_error
@@ -91,7 +92,7 @@ class CheckpointSync:
             with state._lock:
                 state.checkpoints.pop(rel, None)
             try:
-                dest.unlink()
+                force_unlink(dest)
             except OSError:
                 pass
             return

@@ -123,6 +123,9 @@ def up(name: str):
     console.print("[dim]Checking Docker and GPUs...[/]")
     worker.probe()
     docker_ok, gpu_ok = bool(worker.docker_ok), bool(worker.gpu_ok)
+    if not docker_ok and not config.allow_native_runs:
+        console.print("[yellow]Docker isn't reachable, so this machine can't run friends' jobs.[/] "
+                      "[dim]Run 'homie doctor' to see why.[/]")
 
     def on_peer_joined(peer: Peer):
         dashboard.add_event(f"[green]{peer.name}[/] joined ({peer.ip})")
@@ -705,47 +708,81 @@ def config(cpu: float, memory: str, timeout: int, max_jobs: int, pids: int, allo
 
 
 @cli.command()
-@click.option("--name", prompt="Your display name", default=lambda: os.environ.get("USER", "homie"))
-@click.option("--secret", prompt="Group secret (share with your homies)", default=None)
-def setup(name: str, secret: str):
-    """Interactive setup wizard."""
-    from .container import ContainerExecutor
+@click.option("--name", default=None, help="Your display name (default: your login name)")
+@click.option("--secret", default=None, help="The group secret your friends use (blank: make a new one)")
+@click.option("--yes", "-y", is_flag=True, help="Don't ask; use the options and defaults")
+def setup(name: str, secret: str, yes: bool):
+    """Set your name and group secret, then check this machine.
+
+    Keeps your other settings if you've run it before. Everyone in a group
+    must use the same secret: the first person makes one, everyone else
+    pastes it in.
+    """
+    from .config import config_file
+    from .compat import default_username
+
+    path = config_file()
+    existing = path.exists()
+    config = get_or_create_config() if existing else HomieConfig()
 
     console.print()
     console.print("[bold blue]🏠 Homie Compute Setup[/]")
     console.print()
 
-    # Check Docker
-    console.print("Checking Docker... ", end="")
-    executor = ContainerExecutor()
-    if executor.is_available():
-        console.print("[green]OK[/]")
-    else:
-        console.print("[red]NOT FOUND[/]")
-        console.print("[yellow]Please install Docker: https://docs.docker.com/get-docker/[/]")
-        console.print()
-
-    # Check GPU
-    console.print("Checking GPU support... ", end="")
-    if executor.is_available() and executor.has_gpu_support():
-        console.print("[green]OK[/]")
-    else:
-        console.print("[dim]not available[/]")
-
-    # Create config
-    config = HomieConfig(name=name)
-    if secret:
-        config.group_secret = secret
+    if name is None:
+        name = config.name if existing else default_username()
+        if not yes:
+            name = click.prompt("Your display name", default=name)
+    if secret is None and not yes:
+        hint = "keep the current one" if existing else "make a new one"
+        secret = click.prompt(
+            f"Group secret from your friends (blank to {hint})", default="", show_default=False
+        )
+    config.name = name.strip() or default_username()
+    made_secret = False
+    if secret and secret.strip():
+        config.group_secret = secret.strip()
+    elif not existing:
+        made_secret = True  # HomieConfig() already generated one
 
     save_config(config)
+    console.print(f"[green]✓[/] Saved to {path}")
+    if made_secret:
+        console.print()
+        console.print("[bold]New group secret. Send it to your friends:[/]")
+        console.print(f"  [cyan]{config.group_secret}[/]")
 
     console.print()
-    console.print("[green]✓[/] Configuration saved to ~/.homie/config.yaml")
+    _print_doctor()
     console.print()
-    console.print("[bold]Share this with your homies:[/]")
-    console.print(f"  Group Secret: [cyan]{config.group_secret}[/]")
-    console.print()
-    console.print("Run [bold]homie up[/] to start the daemon!")
+    console.print("Run [bold]homie up[/] to share this machine, and [bold]homie peers[/] to see who's online.")
+
+
+@cli.command()
+def doctor():
+    """Check that this machine is ready, and show how to fix what isn't."""
+    ok = _print_doctor()
+    sys.exit(0 if ok else 1)
+
+
+def _print_doctor() -> bool:
+    """Print every check; False if anything is broken."""
+    from rich.text import Text
+    from .doctor import FAIL, INFO, OK, WARN, run_checks
+
+    console.print("[dim]Checking this machine...[/]")
+    marks = {OK: ("✓", "green"), WARN: ("!", "yellow"), FAIL: ("✗", "red"), INFO: ("·", "cyan")}
+    checks = run_checks()
+    for c in checks:
+        mark, color = marks[c.status]
+        line = Text(f"  {mark} ", style=color)
+        line.append(f"{c.title}: ", style="bold")
+        line.append(c.detail)
+        console.print(line)
+        if c.fix:
+            for i, fix_line in enumerate(c.fix.splitlines()):
+                console.print(Text(("      → " if i == 0 else "        ") + fix_line, style="dim"))
+    return not any(c.status == FAIL for c in checks)
 
 
 @cli.command()

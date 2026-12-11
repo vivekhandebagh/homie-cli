@@ -1,0 +1,4 @@
+# Shell scripts must keep LF endings to run (including install.sh piped from curl)
+*.sh   text eol=lf
+# PowerShell is happiest with CRLF on Windows
+*.ps1  text eol=crlf

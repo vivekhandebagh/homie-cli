@@ -1,37 +1,25 @@
-# GPU-enabled worker image for Homie Compute (ML workloads)
-FROM nvidia/cuda:12.1-runtime-ubuntu22.04
+# GPU-enabled worker image for Homie Compute (ML workloads on NVIDIA GPUs).
+#
+# PyTorch's CUDA wheels bundle the CUDA runtime, so a plain Python base is
+# enough; the peer only needs an NVIDIA driver and Docker GPU support
+# (`homie doctor` checks both). CUDA wheels exist for x86-64 only, so build
+# for that platform even on an Apple Silicon Mac:
+#
+#   docker buildx build --platform linux/amd64 -f Dockerfile.gpu -t you/homie-gpu:latest --push .
+FROM python:3.11-slim
 
-# Install Python
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3.11 \
-    python3-pip \
-    python3.11-venv \
-    && rm -rf /var/lib/apt/lists/* \
-    && ln -s /usr/bin/python3.11 /usr/bin/python
-
-# Create non-root user
+# Non-root user matching the uid homie runs jobs as
 RUN groupadd -g 1000 homie && \
     useradd -u 1000 -g homie -m -s /bin/bash homie
 
-# Install ML packages
-RUN pip install --no-cache-dir \
-    torch \
-    torchvision \
-    numpy \
-    pandas \
-    scikit-learn \
-    matplotlib \
-    transformers \
-    accelerate
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cu121 \
+        torch torchvision && \
+    pip install --no-cache-dir \
+        numpy pandas scikit-learn matplotlib transformers accelerate
 
-# Set up workspace
 RUN mkdir /workspace && chown homie:homie /workspace
 WORKDIR /workspace
-
-# Switch to non-root user
 USER homie
-
-# Environment
 ENV PYTHONUNBUFFERED=1
 
 CMD ["python"]
