@@ -289,9 +289,10 @@ def test_config_file_is_utf8(homie_home):
     assert load_config().name == "Zoë 🏠"
 
 
-def test_cli_survives_non_utf8_output(homie_home):
+@pytest.mark.parametrize("encoding", ["cp1252", "cp1252:surrogateescape", "ascii:strict"])
+def test_cli_survives_non_utf8_output(homie_home, encoding):
     """Windows pipes are cp1252: printing emoji used to crash setup before it saved."""
-    env = dict(os.environ, PYTHONIOENCODING="cp1252", HOMIE_HOME=str(homie_home))
+    env = dict(os.environ, PYTHONIOENCODING=encoding, HOMIE_HOME=str(homie_home))
     r = subprocess.run(
         [sys.executable, "-m", "homie.cli", "setup", "--name", "x", "--secret", "y", "--yes"],
         capture_output=True, env=env, timeout=120,

@@ -26,7 +26,8 @@ def safe_console_output() -> None:
     """
     for stream in (sys.stdout, sys.stderr):
         try:
-            if stream is not None and stream.errors == "strict":
+            # "strict" and "surrogateescape" both raise on an emoji
+            if stream is not None and stream.errors not in ("replace", "backslashreplace", "ignore"):
                 stream.reconfigure(errors="replace")
         except (AttributeError, ValueError):
             pass
