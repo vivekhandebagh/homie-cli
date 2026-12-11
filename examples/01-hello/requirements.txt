@@ -1,0 +1,3 @@
+# No dependencies.
+# A requirements.txt also marks this folder as its own project,
+# so homie sends just this folder, not the whole repository.

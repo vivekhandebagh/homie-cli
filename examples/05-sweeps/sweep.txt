@@ -1,0 +1,7 @@
+# One run per line: these are the arguments for sweep.py
+--lr 0.01
+--lr 0.1
+--lr 0.5
+--lr 1.0
+--lr 0.1 --l2 0.01
+--lr 0.5 --l2 0.01

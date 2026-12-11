@@ -1,0 +1,4 @@
+# PyPI wheels for Linux bring their own CUDA libraries, so this is all an
+# NVIDIA peer needs. On a Mac (native runs) the same line gets MPS support.
+torch
+numpy

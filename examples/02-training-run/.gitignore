@@ -1,0 +1,3 @@
+checkpoints/
+model.npz
+metrics.json

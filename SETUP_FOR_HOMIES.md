@@ -55,10 +55,10 @@ homie run hello.py
 `homie doctor` checks most of these for you and prints the fix.
 
 **Nobody shows up in `homie peers`**
-- Everyone must be on the same wifi (or the same Tailscale network, see REMOTE_SETUP.md) with the same secret.
+- Everyone must be on the same wifi (or the same Tailscale network, see [examples/07-tailscale](examples/07-tailscale/)) with the same secret.
 - **macOS:** allow *Local Network* access for your terminal app when asked, or in System Settings → Privacy & Security → Local Network. Also click *Allow* when the firewall asks whether Python may accept incoming connections.
 - **Windows:** the wifi must be a *Private* network (Settings → Network & internet → Wi-Fi → your network), and the firewall must allow homie: click *Allow* on the first-run prompt, or re-run the installer as administrator.
-- Guest, campus and hotel wifi often block devices from talking to each other. Add each other by IP instead (`homie add 192.168.1.42`), or use Tailscale.
+- Guest, campus and hotel wifi often block devices from talking to each other. Add a friend by IP instead (`homie add 192.168.1.42`; one side is enough), or use Tailscale.
 
 **Docker shows as unavailable**
 - Make sure Docker Desktop is running.
