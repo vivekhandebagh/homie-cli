@@ -14,18 +14,21 @@ from typing import Callable, Optional
 import docker
 from docker.types import DeviceRequest
 
-from .jobs import Job, JobResult, safe_relpath
+from .jobs import safe_relpath
 
 
 JOB_LABEL = "homie.job_id"
+WORKER_LABEL = "homie.worker"
 DEFAULT_WORKDIR = "/workspace"
+GPU_PROBE_IMAGE = "python:3.11-slim"
 
 
 @dataclass
-class OutputChunk:
-    """A chunk of output from a running container."""
-    stream: str  # "stdout" or "stderr"
-    data: str
+class Execution:
+    """How a job's process ended."""
+    exit_code: int
+    timed_out: bool = False
+    oom: bool = False
 
 
 @dataclass
@@ -43,12 +46,30 @@ class ContainerConfig:
 # Snapshot of a folder: relative path -> (size, mtime_ns)
 Snapshot = dict[str, tuple[int, int]]
 
+_INTERPRETERS = {
+    ".py": ["python"],
+    ".js": ["node"],
+    ".sh": ["bash"],
+    ".rb": ["ruby"],
+    ".pl": ["perl"],
+    ".php": ["php"],
+}
+
+
+def command_for(script: str, args: list[str], python: str = "python") -> list[str]:
+    """Command that runs a script, picked by its extension (Python if unknown)."""
+    interp = _INTERPRETERS.get(Path(script).suffix.lower(), ["python"])
+    if interp == ["python"]:
+        interp = [python]
+    return interp + [script] + list(args)
+
 
 class ContainerExecutor:
     """Execute jobs inside Docker containers with security constraints."""
 
-    def __init__(self, config: Optional[ContainerConfig] = None):
+    def __init__(self, config: Optional[ContainerConfig] = None, worker_name: str = ""):
         self.config = config or ContainerConfig()
+        self.worker_name = worker_name
         self._client: Optional[docker.DockerClient] = None
         self._running_containers: dict[str, docker.models.containers.Container] = {}
         self._container_lock = threading.Lock()
@@ -69,10 +90,15 @@ class ContainerExecutor:
             return False
 
     def has_gpu_support(self) -> bool:
-        """Check if GPU passthrough is available."""
+        """Check if NVIDIA GPUs can be used inside containers."""
+        if not shutil.which("nvidia-smi"):
+            return False  # no NVIDIA driver: nothing to pass through
         try:
+            # The NVIDIA Container Toolkit mounts nvidia-smi into any container
+            # given --gpus, so the usual job image is enough to test it
+            self.ensure_image(GPU_PROBE_IMAGE)
             self.client.containers.run(
-                "nvidia/cuda:12.1-base-ubuntu22.04",
+                GPU_PROBE_IMAGE,
                 "nvidia-smi",
                 device_requests=[DeviceRequest(count=-1, capabilities=[["gpu"]])],
                 remove=True,
@@ -81,38 +107,22 @@ class ContainerExecutor:
         except Exception:
             return False
 
-    def _get_command(self, job: Job) -> list:
-        """Detect how to run the script based on extension."""
-        ext = Path(job.filename).suffix.lower()
-
-        commands = {
-            ".py": ["python", job.filename],
-            ".js": ["node", job.filename],
-            ".sh": ["bash", job.filename],
-            ".rb": ["ruby", job.filename],
-            ".pl": ["perl", job.filename],
-            ".php": ["php", job.filename],
-        }
-
-        base_cmd = commands.get(ext, ["python", job.filename])
-        return base_cmd + job.args
-
-    def _ensure_image(self, image: str) -> None:
+    def ensure_image(self, image: str, log: Callable[[str], None] = lambda _: None) -> None:
         """Pull image if not available locally."""
         try:
             self.client.images.get(image)
         except docker.errors.ImageNotFound:
-            print(f"Pulling image {image}...")
+            log(f"Pulling image {image} (first use on this peer)...")
             self.client.images.pull(image)
 
-    def _image_workdir(self, image: str) -> str:
+    def image_workdir(self, image: str) -> str:
         """The image's WORKDIR, which is where the job folder is mounted."""
         workdir = self.client.images.get(image).attrs.get("Config", {}).get("WorkingDir") or ""
         if not workdir or workdir == "/":
             return DEFAULT_WORKDIR
         return workdir
 
-    def _seed_from_image(self, image: str, workdir: str, workspace: str) -> None:
+    def seed_from_image(self, image: str, workdir: str, workspace: str) -> None:
         """Copy the image's own WORKDIR contents into the job folder.
 
         The job folder is mounted over WORKDIR, which would otherwise hide
@@ -160,95 +170,87 @@ class ContainerExecutor:
             if os.path.exists(tar_path):
                 os.unlink(tar_path)
 
-    def execute_streaming(
+    def run(
         self,
-        job: Job,
-        on_output: Callable[[OutputChunk], None],
-    ) -> JobResult:
-        """Execute a job inside a container, streaming output via callback.
+        job_id: str,
+        image: str,
+        command: list[str],
+        workspace: str,
+        workdir: str,
+        cwd: str,
+        mounts: list[tuple[str, str, str]],
+        environment: dict[str, str],
+        gpu: bool,
+        network: bool,
+        on_output: Callable[[str, str], None],
+        timeout: Optional[int],
+    ) -> Execution:
+        """Run command in a locked-down container until it exits, streaming output.
 
-        Output is streamed until the container exits, so nothing printed at
-        the end is lost. The job is killed if it runs past the configured
-        timeout.
+        The job folder is mounted at workdir (the image's WORKDIR); extra
+        mounts are (host path, container path, "ro"|"rw"). Killed after
+        `timeout` seconds, or stopped early with stop() / kill_job().
         """
-        # Outer folder stays private (0700); the inner job folder is opened up
-        # so the container's non-root user can write to it on Linux hosts.
-        outer = tempfile.mkdtemp(prefix=f"homie_{job.job_id}_")
-        workspace = os.path.join(outer, "job")
-        os.mkdir(workspace)
-        container = None
-        start_time = time.time()
+        volumes = {workspace: {"bind": workdir, "mode": "rw"}}
+        for host, target, mode in mounts:
+            volumes[host] = {"bind": target, "mode": mode}
+
+        run_kwargs = {
+            "image": image,
+            "command": command,
+            "detach": True,
+            # tini as PID 1: forwards SIGTERM to the job (PID 1 itself ignores
+            # it) so a stopping peer gives the job a real chance to checkpoint
+            "init": True,
+            "working_dir": cwd,
+            "volumes": volumes,
+            "labels": {JOB_LABEL: job_id, WORKER_LABEL: self.worker_name},
+            # Resource limits
+            "nano_cpus": int(self.config.cpu_limit * 1e9),
+            "mem_limit": self.config.memory_limit,
+            "pids_limit": self.config.pids_limit,
+            # Security constraints
+            "network_mode": "bridge" if network else self.config.network_mode,
+            "read_only": True,
+            "user": "1000:1000",
+            "cap_drop": ["ALL"],
+            "security_opt": ["no-new-privileges:true"],
+            # Writable scratch space (not sent back)
+            "tmpfs": {"/tmp": f"size={self.config.tmp_size},mode=1777"},
+            "environment": {
+                "PYTHONUNBUFFERED": "1",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                # The container user has no home folder and the root
+                # filesystem is read-only; caches (pip, torch, HF,
+                # matplotlib) go to /tmp instead.
+                "HOME": "/tmp",
+                "XDG_CACHE_HOME": "/tmp/.cache",
+                "MPLCONFIGDIR": "/tmp/.matplotlib",
+                **environment,
+            },
+        }
+        if gpu:
+            run_kwargs["device_requests"] = [DeviceRequest(count=-1, capabilities=[["gpu"]])]
+            run_kwargs["shm_size"] = "2g"  # PyTorch DataLoader workers share memory through /dev/shm
+
+        container = self.client.containers.run(**run_kwargs)
+        with self._container_lock:
+            self._running_containers[job_id] = container
 
         try:
-            image = job.image
-            self._ensure_image(image)
-            workdir = self._image_workdir(image)
-
-            self._seed_from_image(image, workdir, workspace)
-            self._prepare_workspace(workspace, job)
-            _open_permissions(workspace)
-            before = _snapshot(workspace)
-
-            run_kwargs = {
-                "image": image,
-                "command": self._get_command(job),
-                "detach": True,
-                "working_dir": workdir,
-                "volumes": {workspace: {"bind": workdir, "mode": "rw"}},
-                "labels": {JOB_LABEL: job.job_id},
-                # Resource limits
-                "nano_cpus": int(self.config.cpu_limit * 1e9),
-                "mem_limit": self.config.memory_limit,
-                "pids_limit": self.config.pids_limit,
-                # Security constraints
-                "network_mode": self.config.network_mode,
-                "read_only": True,
-                "user": "1000:1000",
-                "cap_drop": ["ALL"],
-                "security_opt": ["no-new-privileges:true"],
-                # Writable scratch space (not sent back)
-                "tmpfs": {"/tmp": f"size={self.config.tmp_size},mode=1777"},
-                "environment": {
-                    "HOMIE_JOB_ID": job.job_id,
-                    "PYTHONUNBUFFERED": "1",
-                    "PYTHONDONTWRITEBYTECODE": "1",
-                    # The container user has no home folder and the root
-                    # filesystem is read-only; caches (pip, torch, HF,
-                    # matplotlib) go to /tmp instead.
-                    "HOME": "/tmp",
-                    "XDG_CACHE_HOME": "/tmp/.cache",
-                    "MPLCONFIGDIR": "/tmp/.matplotlib",
-                },
-            }
-
-            if job.require_gpu:
-                run_kwargs["device_requests"] = [
-                    DeviceRequest(count=-1, capabilities=[["gpu"]])
-                ]
-
-            container = self.client.containers.run(**run_kwargs)
-
-            with self._container_lock:
-                self._running_containers[job.job_id] = container
-
             # One reader per stream. logs(follow=True) ends only when the
-            # container exits, and has no read timeout, so long silent stretches
-            # (e.g. a slow epoch) don't end the stream.
-            stdout_full: list[str] = []
-            stderr_full: list[str] = []
+            # container exits, and has no read timeout, so long silent
+            # stretches (e.g. a slow epoch) don't end the stream.
             readers = [
                 threading.Thread(
-                    target=self._pump_logs,
-                    args=(container.id, name, sink, on_output),
-                    daemon=True,
+                    target=self._pump_logs, args=(container.id, name, on_output), daemon=True
                 )
-                for name, sink in (("stdout", stdout_full), ("stderr", stderr_full))
+                for name in ("stdout", "stderr")
             ]
             for r in readers:
                 r.start()
 
             timed_out = False
-            timeout = self.config.timeout if self.config.timeout and self.config.timeout > 0 else None
             try:
                 status = container.wait(timeout=timeout)
                 exit_code = status.get("StatusCode", -1)
@@ -267,60 +269,53 @@ class ContainerExecutor:
             for r in readers:
                 r.join(timeout=10)
 
-            output_files = self._collect_outputs(workspace, before)
-            runtime = time.time() - start_time
-
-            error = None
-            if timed_out:
-                error = f"Execution timed out after {self.config.timeout}s (limit set by the peer)"
-            elif exit_code == 137:
-                error = "Container was killed (out of memory, or stopped with homie kill)"
-
-            return JobResult(
-                job_id=job.job_id,
-                exit_code=exit_code,
-                stdout="".join(stdout_full),
-                stderr="".join(stderr_full),
-                output_files=output_files,
-                runtime_seconds=runtime,
-                error=error,
-            )
-
-        except docker.errors.ImageNotFound as e:
-            return JobResult(
-                job_id=job.job_id,
-                exit_code=-1,
-                stdout="",
-                stderr="",
-                runtime_seconds=0,
-                error=f"Docker image not found: {e}",
-            )
-        except Exception as e:
-            return JobResult(
-                job_id=job.job_id,
-                exit_code=-1,
-                stdout="",
-                stderr="",
-                runtime_seconds=time.time() - start_time,
-                error=str(e),
-            )
+            oom = False
+            try:
+                container.reload()
+                oom = bool(container.attrs.get("State", {}).get("OOMKilled"))
+            except Exception:
+                pass
+            return Execution(exit_code=exit_code, timed_out=timed_out, oom=oom)
         finally:
             with self._container_lock:
-                self._running_containers.pop(job.job_id, None)
+                self._running_containers.pop(job_id, None)
+            try:
+                container.remove(force=True)
+            except Exception:
+                pass
 
-            if container:
-                try:
-                    container.remove(force=True)
-                except Exception:
-                    pass
-            shutil.rmtree(outer, ignore_errors=True)
+    def stop(self, job_id: str, grace: int) -> bool:
+        """SIGTERM the job, then kill it if it's still running after `grace` seconds."""
+        with self._container_lock:
+            container = self._running_containers.get(job_id)
+        if container is None:
+            return False
+        try:
+            container.stop(timeout=grace)
+            return True
+        except Exception:
+            return False
+
+    def cleanup_orphans(self) -> int:
+        """Remove containers this worker left behind (e.g. after a crash)."""
+        try:
+            leftover = self.client.containers.list(
+                all=True, filters={"label": f"{WORKER_LABEL}={self.worker_name}"}
+            )
+        except Exception:
+            return 0
+        for c in leftover:
+            try:
+                c.remove(force=True)
+            except Exception:
+                pass
+        return len(leftover)
 
     def _pump_logs(
         self,
         container_id: str,
         stream: str,
-        sink: list[str],
-        on_output: Callable[[OutputChunk], None],
+        on_output: Callable[[str, str], None],
     ) -> None:
         """Forward one of a container's output streams until it exits."""
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -335,12 +330,10 @@ class ContainerExecutor:
             for chunk in chunks:
                 text = decoder.decode(chunk)
                 if text:
-                    sink.append(text)
-                    on_output(OutputChunk(stream=stream, data=text))
+                    on_output(stream, text)
             tail = decoder.decode(b"", final=True)
             if tail:
-                sink.append(tail)
-                on_output(OutputChunk(stream=stream, data=tail))
+                on_output(stream, tail)
         except Exception:
             pass
 
@@ -354,13 +347,17 @@ class ContainerExecutor:
             container = self._running_containers.get(job_id)
 
         try:
-            if container is None:
-                matches = self.client.containers.list(filters={"label": f"{JOB_LABEL}={job_id}"})
-                if not matches:
-                    return False
-                container = matches[0]
-            container.kill()
-            return True
+            if container is not None:
+                container.kill()
+                return True
+            # A run id matches each of its attempts (<run>.<attempt>)
+            matches = [
+                c for c in self.client.containers.list(filters={"label": JOB_LABEL})
+                if c.labels.get(JOB_LABEL) == job_id or c.labels.get(JOB_LABEL, "").startswith(job_id + ".")
+            ]
+            for c in matches:
+                c.kill()
+            return bool(matches)
         except Exception:
             return False
 
@@ -369,39 +366,19 @@ class ContainerExecutor:
         with self._container_lock:
             return list(self._running_containers.keys())
 
-    def _prepare_workspace(self, workspace: str, job: Job) -> None:
-        """Write job files to the workspace, keeping their folder layout."""
-        entries = [(job.filename, job.code)] + list(job.files.items())
-        for name, content in entries:
-            rel = safe_relpath(name)
-            file_path = os.path.join(workspace, rel)
-            os.makedirs(os.path.dirname(file_path), exist_ok=True)
-            with open(file_path, "wb") as f:
-                f.write(content)
-
-    def _collect_outputs(self, workspace: str, before: Snapshot) -> dict[str, bytes]:
-        """Collect files the job created or changed."""
-        outputs = {}
-        for rel, stat in _snapshot(workspace).items():
-            if before.get(rel) == stat:
-                continue
-            try:
-                with open(os.path.join(workspace, rel), "rb") as f:
-                    outputs[rel] = f.read()
-            except Exception:
-                pass
-        return outputs
-
 
 def _snapshot(root: str) -> Snapshot:
-    """Size and mtime of every file under root."""
+    """Size and mtime of every regular file under root (symlinks are skipped, never followed)."""
+    import stat as _stat
     snap: Snapshot = {}
     for dirpath, _, files in os.walk(root):
         for name in files:
             full = os.path.join(dirpath, name)
             try:
-                st = os.stat(full)
+                st = os.lstat(full)
             except OSError:
+                continue
+            if not _stat.S_ISREG(st.st_mode):
                 continue
             snap[os.path.relpath(full, root).replace(os.sep, "/")] = (st.st_size, st.st_mtime_ns)
     return snap

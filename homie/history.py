@@ -4,10 +4,13 @@ import json
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from .config import homie_dir
 from typing import Optional
 
 
-HISTORY_FILE = Path.home() / ".homie" / "job_history.jsonl"
+def _history_file() -> Path:
+    return homie_dir() / "job_history.jsonl"
 MAX_HISTORY_ENTRIES = 1000  # Keep last 1000 jobs
 
 
@@ -81,9 +84,9 @@ class JobHistoryEntry:
 
 def ensure_history_file() -> None:
     """Ensure history file exists."""
-    HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-    if not HISTORY_FILE.exists():
-        HISTORY_FILE.touch()
+    _history_file().parent.mkdir(parents=True, exist_ok=True)
+    if not _history_file().exists():
+        _history_file().touch()
 
 
 def append_job_start(
@@ -111,7 +114,7 @@ def append_job_start(
         start_time=time.time(),
     )
 
-    with open(HISTORY_FILE, "a") as f:
+    with open(_history_file(), "a") as f:
         f.write(json.dumps(entry.to_dict()) + "\n")
 
 
@@ -171,7 +174,7 @@ def read_history(
 
     entries = []
     try:
-        with open(HISTORY_FILE, "r") as f:
+        with open(_history_file(), "r") as f:
             for line in f:
                 line = line.strip()
                 if not line:
@@ -256,7 +259,7 @@ def _write_history(entries: list[JobHistoryEntry]) -> None:
     if len(entries) > MAX_HISTORY_ENTRIES:
         entries = entries[-MAX_HISTORY_ENTRIES:]
 
-    with open(HISTORY_FILE, "w") as f:
+    with open(_history_file(), "w") as f:
         for entry in entries:
             f.write(json.dumps(entry.to_dict()) + "\n")
 
@@ -268,6 +271,6 @@ def clear_history() -> int:
         Number of entries cleared
     """
     count = len(read_history())
-    if HISTORY_FILE.exists():
-        HISTORY_FILE.unlink()
+    if _history_file().exists():
+        _history_file().unlink()
     return count

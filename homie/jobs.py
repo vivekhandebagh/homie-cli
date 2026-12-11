@@ -1,245 +1,222 @@
-"""Job serialization and authentication."""
+"""Jobs and results as they travel between peers.
 
-import base64
-import hashlib
-import hmac
-import json
+A job names its files by content hash (see blobs.py); the bytes travel
+separately and only when the peer doesn't have them yet.
+"""
+
 import os
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Optional
 
+from .protocol import is_hash
 
-@dataclass
-class Job:
-    """A compute job to be executed on a peer."""
-
-    job_id: str
-    sender: str
-    filename: str
-    code: bytes
-    image: str = "python:3.11-slim"  # Docker image to run the job in
-    args: list[str] = field(default_factory=list)
-    files: dict[str, bytes] = field(default_factory=dict)
-    require_gpu: bool = False
-    timestamp: float = field(default_factory=time.time)
+RUNTIMES = ("docker", "native")
+ENV_KEY = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
 
 
-@dataclass
-class JobResult:
-    """Result of job execution."""
-
-    job_id: str
-    exit_code: int
-    stdout: str
-    stderr: str
-    output_files: dict[str, bytes] = field(default_factory=dict)
-    runtime_seconds: float = 0.0
-    error: Optional[str] = None
-
-
-def generate_job_id() -> str:
-    """Generate a unique job ID."""
+def new_id() -> str:
     return uuid.uuid4().hex[:8]
-
-
-MAX_PAYLOAD_BYTES = 100 * 1024 * 1024  # largest job message a worker accepts
-
-# Folders skipped when a whole directory is sent with -f
-SKIP_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules", ".mypy_cache", ".pytest_cache"}
 
 
 def safe_relpath(name: str) -> str:
     """Return name as a normalized relative path, or raise ValueError.
 
-    Job file names come from the network, so they must never point outside the
-    job's folder (no absolute paths, no '..').
+    Paths come from the network, so they must never point outside the job's
+    folder (no absolute paths, no '..').
     """
-    if not name or "\\" in name:
+    if not isinstance(name, str) or not name or "\\" in name or "\x00" in name:
         raise ValueError(f"Invalid file path in job: {name!r}")
     norm = os.path.normpath(name)
     if os.path.isabs(norm) or norm == "." or norm.split(os.sep)[0] == "..":
         raise ValueError(f"Invalid file path in job: {name!r}")
-    return norm
+    return norm.replace(os.sep, "/")
 
 
-def _job_path(fp: Path, base: Path) -> str:
-    """Path a file should have inside the job folder.
-
-    Files under the script's folder keep their layout relative to it
-    (proj/src/model.py -> src/model.py when running proj/train.py); anything
-    else lands at the top level under its own name.
-    """
-    try:
-        return fp.resolve().relative_to(base).as_posix()
-    except ValueError:
-        return fp.name
+def _check_manifest(m, what: str) -> dict[str, str]:
+    if not isinstance(m, dict):
+        raise ValueError(f"bad {what} manifest")
+    out = {}
+    for path, h in m.items():
+        if not is_hash(h):
+            raise ValueError(f"bad hash for {path!r} in {what} manifest")
+        out[safe_relpath(path)] = h
+    return out
 
 
-def collect_files(paths: list[str], base: Path) -> dict[str, bytes]:
-    """Read files and folders given with -f, keeping their relative layout."""
-    files: dict[str, bytes] = {}
-    for raw in paths:
-        fp = Path(raw)
-        if not fp.exists():
-            raise FileNotFoundError(f"File not found: {raw}")
-        if fp.is_dir():
-            root = fp.resolve()
-            try:
-                prefix = root.relative_to(base).as_posix()
-            except ValueError:
-                prefix = root.name
-            for dirpath, dirnames, filenames in os.walk(root):
-                dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
-                for name in filenames:
-                    full = Path(dirpath) / name
-                    rel = full.relative_to(root).as_posix()
-                    key = rel if prefix in ("", ".") else f"{prefix}/{rel}"
-                    files[key] = full.read_bytes()
-        else:
-            files[_job_path(fp, base)] = fp.read_bytes()
-    return files
+@dataclass
+class Job:
+    """One attempt at running a run on a peer."""
 
+    job_id: str
+    run_id: str
+    sender: str
+    entry: str  # script path, relative to the project root
+    manifest: dict[str, str]  # project files: relpath -> sha256
+    args: list[str] = field(default_factory=list)
+    attempt: int = 1
+    cwd: str = ""  # working folder, relative to the project root
+    image: str = "python:3.11-slim"  # base image (docker runtime)
+    runtime: str = "docker"
+    requirements: Optional[str] = None  # pip requirements, installed into a cached env
+    env_id: str = ""
+    data_manifest: dict[str, str] = field(default_factory=dict)
+    data_id: Optional[str] = None
+    checkpoint_manifest: dict[str, str] = field(default_factory=dict)  # resume state
+    require_gpu: bool = False
+    network: bool = False
+    environment: dict[str, str] = field(default_factory=dict)
+    token: str = ""  # secret shared by the sender and this job's worker; needed to follow, fetch or kill it
+    timestamp: float = field(default_factory=time.time)
 
-def create_job(
-    sender: str,
-    script_path: str,
-    args: list[str] = None,
-    extra_files: list[str] = None,
-    require_gpu: bool = False,
-    image: str = "python:3.11-slim",
-) -> Job:
-    """Create a job from a script file.
+    @property
+    def filename(self) -> str:
+        return self.entry
 
-    extra_files may name files or folders; their paths relative to the
-    script's folder are preserved so imports like `from src.model import X`
-    keep working on the peer.
-    """
-    path = Path(script_path)
-    if not path.exists():
-        raise FileNotFoundError(f"Script not found: {script_path}")
+    def all_hashes(self) -> set[str]:
+        return set(self.manifest.values()) | set(self.data_manifest.values()) | set(self.checkpoint_manifest.values())
 
-    code = path.read_bytes()
-    base = path.resolve().parent
-    files = collect_files(list(extra_files or []), base)
-    files.pop(path.name, None)  # the script itself is sent separately
-
-    return Job(
-        job_id=generate_job_id(),
-        sender=sender,
-        filename=path.name,
-        code=code,
-        image=image,
-        args=args or [],
-        files=files,
-        require_gpu=require_gpu,
-    )
-
-
-def compute_auth_hmac(job_id: str, timestamp: float, group_secret: str) -> str:
-    """Compute HMAC for job authentication."""
-    msg = f"{job_id}:{timestamp}".encode()
-    return hmac.new(group_secret.encode(), msg, hashlib.sha256).hexdigest()
-
-
-def verify_auth_hmac(
-    job_id: str, timestamp: float, provided_hmac: str, group_secret: str
-) -> bool:
-    """Verify job authentication HMAC."""
-    expected = compute_auth_hmac(job_id, timestamp, group_secret)
-    return hmac.compare_digest(expected, provided_hmac)
-
-
-def serialize_job(job: Job, group_secret: str) -> str:
-    """Serialize a job to JSON with authentication."""
-    auth_hmac = compute_auth_hmac(job.job_id, job.timestamp, group_secret)
-
-    payload = {
-        "job": {
-            "job_id": job.job_id,
-            "sender": job.sender,
-            "filename": job.filename,
-            "code": base64.b64encode(job.code).decode(),
-            "image": job.image,
-            "args": job.args,
-            "files": {k: base64.b64encode(v).decode() for k, v in job.files.items()},
-            "require_gpu": job.require_gpu,
-            "timestamp": job.timestamp,
-        },
-        "auth": {
-            "hmac": auth_hmac,
-        },
-    }
-    return json.dumps(payload)
-
-
-def deserialize_job(data: str, group_secret: str) -> Job:
-    """Deserialize a job from JSON and verify authentication."""
-    payload = json.loads(data)
-
-    job_data = payload["job"]
-    auth_data = payload["auth"]
-
-    # Verify authentication
-    if not verify_auth_hmac(
-        job_data["job_id"],
-        job_data["timestamp"],
-        auth_data["hmac"],
-        group_secret,
-    ):
-        raise ValueError("Job authentication failed - invalid HMAC")
-
-    # Check timestamp freshness (within 5 minutes)
-    if abs(time.time() - job_data["timestamp"]) > 300:
-        raise ValueError("Job authentication failed - timestamp too old")
-
-    filename = safe_relpath(job_data["filename"])
-    for name in job_data["files"]:
-        safe_relpath(name)
-
-    return Job(
-        job_id=job_data["job_id"],
-        sender=job_data["sender"],
-        filename=filename,
-        code=base64.b64decode(job_data["code"]),
-        image=job_data.get("image", "python:3.11-slim"),
-        args=job_data["args"],
-        files={k: base64.b64decode(v) for k, v in job_data["files"].items()},
-        require_gpu=job_data.get("require_gpu", False),
-        timestamp=job_data["timestamp"],
-    )
-
-
-def serialize_result(result: JobResult) -> str:
-    """Serialize a job result to JSON."""
-    return json.dumps(
-        {
-            "job_id": result.job_id,
-            "exit_code": result.exit_code,
-            "stdout": result.stdout,
-            "stderr": result.stderr,
-            "output_files": {
-                k: base64.b64encode(v).decode() for k, v in result.output_files.items()
-            },
-            "runtime_seconds": result.runtime_seconds,
-            "error": result.error,
+    def to_dict(self) -> dict:
+        return {
+            "job_id": self.job_id,
+            "run_id": self.run_id,
+            "sender": self.sender,
+            "entry": self.entry,
+            "manifest": self.manifest,
+            "args": self.args,
+            "attempt": self.attempt,
+            "cwd": self.cwd,
+            "image": self.image,
+            "runtime": self.runtime,
+            "requirements": self.requirements,
+            "env_id": self.env_id,
+            "data_manifest": self.data_manifest,
+            "data_id": self.data_id,
+            "checkpoint_manifest": self.checkpoint_manifest,
+            "require_gpu": self.require_gpu,
+            "network": self.network,
+            "environment": self.environment,
+            "token": self.token,
+            "timestamp": self.timestamp,
         }
-    )
+
+    @staticmethod
+    def from_dict(d: dict) -> "Job":
+        """Build and validate a job received from the network (raises ValueError)."""
+        try:
+            job_id = str(d["job_id"])
+            run_id = str(d["run_id"])
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", job_id) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", run_id):
+                raise ValueError("bad job id")
+            manifest = _check_manifest(d["manifest"], "project")
+            entry = safe_relpath(d["entry"])
+            if entry not in manifest:
+                raise ValueError(f"script {entry} is not in the job's files")
+            cwd = d.get("cwd") or ""
+            if cwd:
+                cwd = safe_relpath(cwd)
+            runtime = d.get("runtime", "docker")
+            if runtime not in RUNTIMES:
+                raise ValueError(f"unknown runtime {runtime!r}")
+            args = d.get("args") or []
+            if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+                raise ValueError("bad args")
+            environment = d.get("environment") or {}
+            if not isinstance(environment, dict) or not all(
+                ENV_KEY.match(k) and isinstance(v, str) and len(v) < 4096 for k, v in environment.items()
+            ):
+                raise ValueError("bad environment variables")
+            requirements = d.get("requirements")
+            if requirements is not None and (not isinstance(requirements, str) or len(requirements) > 256 * 1024):
+                raise ValueError("bad requirements")
+            env_id = str(d.get("env_id") or "")
+            if env_id and not re.fullmatch(r"[0-9a-f]{16}", env_id):
+                raise ValueError("bad env id")
+            token = str(d.get("token") or "")
+            if not re.fullmatch(r"[0-9a-f]{32,64}", token):
+                raise ValueError("job has no valid token")
+            data_id = d.get("data_id")
+            if data_id is not None and not re.fullmatch(r"[0-9a-f]{16}", str(data_id)):
+                raise ValueError("bad data id")
+            return Job(
+                job_id=job_id,
+                run_id=run_id,
+                sender=str(d["sender"]),
+                entry=entry,
+                manifest=manifest,
+                args=args,
+                attempt=int(d.get("attempt", 1)),
+                cwd=cwd,
+                image=str(d.get("image") or "python:3.11-slim"),
+                runtime=runtime,
+                requirements=requirements,
+                env_id=env_id,
+                data_manifest=_check_manifest(d.get("data_manifest") or {}, "data"),
+                data_id=data_id,
+                checkpoint_manifest=_check_manifest(d.get("checkpoint_manifest") or {}, "checkpoint"),
+                require_gpu=bool(d.get("require_gpu", False)),
+                network=bool(d.get("network", False)),
+                environment=environment,
+                token=token,
+                timestamp=float(d.get("timestamp", time.time())),
+            )
+        except (KeyError, TypeError, AttributeError) as e:
+            raise ValueError(f"malformed job: {e}")
 
 
-def deserialize_result(data: str) -> JobResult:
-    """Deserialize a job result from JSON."""
-    payload = json.loads(data)
-    return JobResult(
-        job_id=payload["job_id"],
-        exit_code=payload["exit_code"],
-        stdout=payload["stdout"],
-        stderr=payload["stderr"],
-        output_files={
-            k: base64.b64decode(v) for k, v in payload.get("output_files", {}).items()
-        },
-        runtime_seconds=payload.get("runtime_seconds", 0.0),
-        error=payload.get("error"),
-    )
+FileList = dict[str, list]  # relpath -> [sha256, size]
+
+
+@dataclass
+class JobResult:
+    """Outcome of one attempt. Files are referenced by hash and fetched separately."""
+
+    job_id: str
+    exit_code: int
+    runtime_seconds: float = 0.0
+    error: Optional[str] = None
+    error_code: Optional[str] = None
+    outputs: FileList = field(default_factory=dict)  # files the job created or changed
+    checkpoints: FileList = field(default_factory=dict)  # final state of /checkpoints
+
+    @property
+    def ok(self) -> bool:
+        return self.exit_code == 0 and self.error is None
+
+    def to_dict(self) -> dict:
+        return {
+            "job_id": self.job_id,
+            "exit_code": self.exit_code,
+            "runtime_seconds": self.runtime_seconds,
+            "error": self.error,
+            "error_code": self.error_code,
+            "outputs": self.outputs,
+            "checkpoints": self.checkpoints,
+        }
+
+    @staticmethod
+    def from_dict(d: dict) -> "JobResult":
+        def files(m) -> FileList:
+            out = {}
+            for p, v in (m or {}).items():
+                h, size = v
+                if not is_hash(h):
+                    raise ValueError("bad hash in result")
+                out[safe_relpath(p)] = [h, int(size)]
+            return out
+
+        return JobResult(
+            job_id=str(d.get("job_id", "")),
+            exit_code=int(d.get("exit_code", -1)),
+            runtime_seconds=float(d.get("runtime_seconds") or 0.0),
+            error=d.get("error"),
+            error_code=d.get("error_code"),
+            outputs=files(d.get("outputs")),
+            checkpoints=files(d.get("checkpoints")),
+        )
+
+
+def error_result(job_id: str, code: str, message: str) -> JobResult:
+    return JobResult(job_id=job_id, exit_code=-1, error=message, error_code=code)

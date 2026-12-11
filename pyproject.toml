@@ -15,9 +15,11 @@ dependencies = [
     "rich>=13.0",
     "docker>=7.0.0",
     "pyyaml>=6.0",
+    "pathspec>=0.11",
 ]
 
 [project.optional-dependencies]
+dev = ["pytest>=7"]
 ray = ["ray[default]>=2.9.0"]
 
 [project.scripts]

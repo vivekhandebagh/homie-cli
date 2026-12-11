@@ -1,5 +1,6 @@
 """System utilities for resource monitoring."""
 
+import platform
 import socket
 import subprocess
 from dataclasses import dataclass
@@ -20,6 +21,7 @@ class SystemStats:
     gpu_name: Optional[str] = None
     gpu_memory_total_gb: Optional[float] = None
     gpu_memory_free_gb: Optional[float] = None
+    gpu_count: int = 0
 
 
 def get_local_ip() -> str:
@@ -61,10 +63,15 @@ def get_ram_free_gb() -> float:
 
 
 def get_gpu_info() -> tuple[Optional[str], Optional[float], Optional[float]]:
-    """
-    Get GPU information using nvidia-smi.
-    Returns: (gpu_name, total_memory_gb, free_memory_gb) or (None, None, None)
-    """
+    """First NVIDIA GPU's (name, total GB, free GB), or Nones. See get_gpus()."""
+    gpus = get_gpus()
+    if not gpus:
+        return None, None, None
+    return gpus[0]["name"], gpus[0]["total_gb"], gpus[0]["free_gb"]
+
+
+def get_gpus() -> list[dict]:
+    """Every NVIDIA GPU: [{name, total_gb, free_gb}], empty if none or no nvidia-smi."""
     try:
         result = subprocess.run(
             [
@@ -76,22 +83,44 @@ def get_gpu_info() -> tuple[Optional[str], Optional[float], Optional[float]]:
             text=True,
             timeout=5,
         )
-        if result.returncode == 0 and result.stdout.strip():
-            line = result.stdout.strip().split("\n")[0]
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return []
+    gpus = []
+    if result.returncode == 0:
+        for line in result.stdout.strip().splitlines():
             parts = [p.strip() for p in line.split(",")]
             if len(parts) >= 3:
-                name = parts[0]
-                total_mb = float(parts[1])
-                free_mb = float(parts[2])
-                return name, total_mb / 1024, free_mb / 1024
-    except (subprocess.TimeoutExpired, FileNotFoundError, ValueError):
-        pass
-    return None, None, None
+                try:
+                    gpus.append({
+                        "name": parts[0],
+                        "total_gb": float(parts[1]) / 1024,
+                        "free_gb": float(parts[2]) / 1024,
+                    })
+                except ValueError:
+                    pass
+    return gpus
+
+
+def get_apple_gpu() -> Optional[str]:
+    """Chip name on Apple Silicon Macs (whose GPU PyTorch reaches as 'mps'), else None."""
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        return None
+    try:
+        out = subprocess.run(
+            ["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True, timeout=5
+        ).stdout.strip()
+        return out or "Apple Silicon"
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return "Apple Silicon"
 
 
 def get_system_stats() -> SystemStats:
     """Get comprehensive system statistics."""
-    gpu_name, gpu_total, gpu_free = get_gpu_info()
+    gpus = get_gpus()
+    gpu_name = gpus[0]["name"] if gpus else None
+    gpu_total = gpus[0]["total_gb"] if gpus else None
+    # A job gets whole GPUs, so the most free memory on any one GPU is what counts
+    gpu_free = max(g["free_gb"] for g in gpus) if gpus else None
 
     return SystemStats(
         hostname=get_hostname(),
@@ -102,4 +131,5 @@ def get_system_stats() -> SystemStats:
         gpu_name=gpu_name,
         gpu_memory_total_gb=gpu_total,
         gpu_memory_free_gb=gpu_free,
+        gpu_count=len(gpus),
     )

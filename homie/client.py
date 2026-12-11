@@ -1,282 +1,228 @@
-"""TCP client for submitting jobs to peers.
+"""Talks to peers' workers: upload files, submit and follow jobs, fetch results.
 
-See worker.py for the wire protocol.
+See protocol.py for the wire format. The run supervisor (supervisor.py)
+builds retries, rescheduling and checkpoint sync on top of these calls.
 """
 
 import json
 import socket
-import time
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional
 
+from .blobs import BlobStore
 from .config import HomieConfig
-from .discovery import Peer
-from .history import append_job_start, update_job_completion
-from .jobs import (
-    MAX_PAYLOAD_BYTES,
-    Job,
-    JobResult,
-    compute_auth_hmac,
-    deserialize_result,
-    serialize_job,
+from .jobs import Job, JobResult
+from .protocol import (
+    CHUNK,
+    ProtocolError,
+    recv_exactly,
+    recv_frame,
+    recv_reply,
+    send_frame,
+    sign,
 )
 
 # The worker sends a keepalive every 15s, so this much silence means the
 # connection is gone, not that the job is quiet.
-READ_TIMEOUT = 60.0
+READ_TIMEOUT = 35.0
 CONNECT_TIMEOUT = 10.0
-RECONNECT_DELAY = 5.0
-DEFAULT_RECONNECT_WINDOW = 600.0  # keep trying to re-attach for this long
 
 
 class ConnectionLost(Exception):
     """The connection to the peer dropped before the job's result arrived."""
 
 
-def _error_result(job_id: str, message: str) -> JobResult:
-    return JobResult(job_id=job_id, exit_code=-1, stdout="", stderr="", error=message)
+class PeerError(Exception):
+    """The peer refused a request."""
+
+    def __init__(self, message: str, code: Optional[str] = None):
+        super().__init__(message)
+        self.code = code
+
+
+def describe_connect_error(name: str, ip: str, port: int, e: OSError) -> str:
+    if isinstance(e, ConnectionRefusedError):
+        return f"connection refused by {name} ({ip}:{port}); is 'homie up' running there?"
+    if isinstance(e, socket.timeout):
+        return f"timed out connecting to {name} ({ip}:{port})"
+    return f"could not connect to {name} ({ip}:{port}): {e}"
 
 
 class Client:
-    """Client for sending jobs to peer workers."""
-
     def __init__(self, config: HomieConfig):
         self.config = config
 
-    def run_job(
-        self,
-        peer: Peer,
-        job: Job,
-        on_stdout: Optional[Callable[[str], None]] = None,
-        on_stderr: Optional[Callable[[str], None]] = None,
-        on_reconnect: Optional[Callable[[str], None]] = None,
-        reconnect_window: float = DEFAULT_RECONNECT_WINDOW,
-    ) -> JobResult:
-        """
-        Send a job to a peer and stream its output until it finishes.
+    # ------------------------------------------------------------------
 
-        If the connection drops, the job keeps running on the peer and this
-        re-attaches automatically for up to `reconnect_window` seconds. After
-        that, `homie attach <job_id>` can still collect the result.
-        """
-        job_data = serialize_job(job, self.config.group_secret).encode()
-        if len(job_data) > MAX_PAYLOAD_BYTES:
-            mb = len(job_data) / (1024 * 1024)
-            return _error_result(
-                job.job_id,
-                f"Job is {mb:.0f} MB after encoding; peers accept at most "
-                f"{MAX_PAYLOAD_BYTES // (1024 * 1024)} MB. Bake large data into the Docker image instead.",
-            )
-
-        append_job_start(
-            job_id=job.job_id,
-            sender=job.sender,
-            peer=peer.name,  # From mooch's perspective, peer is who's running it
-            filename=job.filename,
-            args=job.args,
-            image=job.image,
-            require_gpu=job.require_gpu,
-            role="mooch",
-        )
-
-        received = [0]  # output chunks seen so far, for resuming
+    def _open(self, ip: str, port: int, kind: bytes, body: dict, timeout: float = CONNECT_TIMEOUT) -> socket.socket:
+        sock = socket.create_connection((ip, port), timeout=timeout)
         try:
-            sock = self._connect(peer)
-        except OSError as e:
-            return self._finish(job.job_id, _error_result(job.job_id, self._describe_connect_error(peer, e)))
+            sock.settimeout(READ_TIMEOUT)
+            body = dict(body)
+            body.setdefault("requester", self.config.name)
+            send_frame(sock, kind, sign(body, self.config.group_secret))
+        except Exception:
+            sock.close()
+            raise
+        return sock
 
+    def _call(self, peer, kind: bytes, body: dict, timeout: float = CONNECT_TIMEOUT) -> dict:
+        """Request with a b'1'/b'0' + JSON reply; raises PeerError or OSError."""
+        sock = self._open(peer.ip, peer.port, kind, body, timeout)
         try:
-            sock.sendall(b'J' + len(job_data).to_bytes(4, "big") + job_data)
-            result = self._read_stream(sock, received, on_stdout, on_stderr)
-        except (ConnectionLost, OSError):
-            result = self._reattach_loop(
-                peer, job.job_id, received, on_stdout, on_stderr, on_reconnect, reconnect_window
-            )
+            ok, reply = recv_reply(sock)
+        except ProtocolError as e:
+            raise PeerError(f"{peer.name}: {e}")
         finally:
             sock.close()
-
-        return self._finish(job.job_id, result)
-
-    def attach(
-        self,
-        peer: Peer,
-        job_id: str,
-        on_stdout: Optional[Callable[[str], None]] = None,
-        on_stderr: Optional[Callable[[str], None]] = None,
-        on_reconnect: Optional[Callable[[str], None]] = None,
-        reconnect_window: float = DEFAULT_RECONNECT_WINDOW,
-    ) -> JobResult:
-        """Re-attach to a job from the start of its output and wait for its result."""
-        received = [0]
-        result = self._reattach_loop(
-            peer, job_id, received, on_stdout, on_stderr, on_reconnect, reconnect_window,
-            first_delay=0,
-        )
-        return self._finish(job_id, result)
+        if not ok:
+            raise PeerError(f"{peer.name}: {reply.get('error', 'refused')}", reply.get("code"))
+        return reply
 
     # ------------------------------------------------------------------
 
-    def _finish(self, job_id: str, result: JobResult) -> JobResult:
-        """Record the job's outcome in local history."""
-        update_job_completion(
-            job_id=job_id,
-            exit_code=result.exit_code,
-            runtime_seconds=result.runtime_seconds,
-            error=result.error,
-            output_file_count=len(result.output_files),
-        )
-        return result
-
-    def _connect(self, peer: Peer) -> socket.socket:
-        sock = socket.create_connection((peer.ip, peer.port), timeout=CONNECT_TIMEOUT)
-        sock.settimeout(READ_TIMEOUT)
-        return sock
-
-    @staticmethod
-    def _describe_connect_error(peer: Peer, e: OSError) -> str:
-        if isinstance(e, ConnectionRefusedError):
-            return f"Connection refused by {peer.name} ({peer.ip}:{peer.port}) - is 'homie up' running there?"
-        if isinstance(e, socket.timeout):
-            return f"Timed out connecting to {peer.name} ({peer.ip}:{peer.port})"
-        return f"Could not connect to {peer.name} ({peer.ip}:{peer.port}): {e}"
-
-    def _reattach_loop(
-        self,
-        peer: Peer,
-        job_id: str,
-        received: list[int],
-        on_stdout,
-        on_stderr,
-        on_reconnect,
-        window: float,
-        first_delay: float = RECONNECT_DELAY,
-    ) -> JobResult:
-        """Keep trying to re-attach until the result arrives or the window closes."""
-        deadline = time.time() + window
-        delay = first_delay
-        last_error = "connection lost"
-        while True:
-            if delay:
-                if on_reconnect:
-                    on_reconnect(f"Connection to {peer.name} lost ({last_error}); retrying in {int(delay)}s...")
-                time.sleep(delay)
-            try:
-                sock = self._connect(peer)
-            except OSError as e:
-                last_error = str(e) or type(e).__name__
-            else:
-                try:
-                    payload = self._signed(job_id, {"job_id": job_id, "offset": received[0]})
-                    sock.sendall(b'A' + len(payload).to_bytes(4, "big") + payload)
-                    if on_reconnect and delay:
-                        on_reconnect(f"Re-attached to {peer.name}")
-                    return self._read_stream(sock, received, on_stdout, on_stderr)
-                except (ConnectionLost, OSError) as e:
-                    last_error = str(e) or type(e).__name__
-                finally:
-                    sock.close()
-
-            delay = RECONNECT_DELAY
-            if time.time() + delay > deadline:
-                return _error_result(
-                    job_id,
-                    f"Lost connection to {peer.name} and could not re-attach ({last_error}). "
-                    f"The job may still be running: collect it later with 'homie attach {job_id} -p {peer.name}'.",
-                )
-
-    def _read_stream(self, sock: socket.socket, received: list[int], on_stdout, on_stderr) -> JobResult:
-        """Read O/E/H messages until the final R; raise ConnectionLost if it drops."""
-        while True:
-            msg_type = self._recv_or_lost(sock, 1)
-
-            if msg_type == b'H':
-                continue
-
-            if msg_type in (b'O', b'E'):
-                length = int.from_bytes(self._recv_or_lost(sock, 4), "big")
-                data = self._recv_or_lost(sock, length) if length else b""
-                received[0] += 1
-                callback = on_stdout if msg_type == b'O' else on_stderr
-                if callback:
-                    callback(data.decode("utf-8", errors="replace"))
-                continue
-
-            if msg_type == b'R':
-                length = int.from_bytes(self._recv_or_lost(sock, 4), "big")
-                return deserialize_result(self._recv_or_lost(sock, length).decode())
-
-            # Older workers send errors as a bare length-prefixed result
-            length = int.from_bytes(msg_type + self._recv_or_lost(sock, 3), "big")
-            if length > MAX_PAYLOAD_BYTES:
-                raise ConnectionLost("unrecognized response from peer")
-            return deserialize_result(self._recv_or_lost(sock, length).decode())
-
-    def _recv_or_lost(self, sock: socket.socket, n: int) -> bytes:
+    def info(self, ip: str, port: int, timeout: float = 3.0) -> Optional[dict]:
+        """A peer's current status (same as its heartbeat), or None if unreachable."""
         try:
-            data = self._recv_exactly(sock, n)
+            sock = self._open(ip, port, b"I", {}, timeout)
+        except OSError:
+            return None
+        try:
+            sock.settimeout(timeout + 2)
+            ok, reply = recv_reply(sock)
+            return reply if ok else None
+        except (OSError, ProtocolError, ValueError):
+            return None
+        finally:
+            sock.close()
+
+    def missing(self, peer, hashes: list[str]) -> list[str]:
+        return self._call(peer, b"M", {"hashes": sorted(set(hashes))}).get("missing", [])
+
+    def upload(
+        self,
+        peer,
+        items: list[tuple[str, int, str]],
+        progress: Callable[[int], None] = lambda _: None,
+    ) -> None:
+        """Send blobs (hash, size, local path). Raises PeerError if any arrive damaged."""
+        if not items:
+            return
+        sock = self._open(peer.ip, peer.port, b"B", {"blobs": [{"hash": h, "size": s} for h, s, _ in items]})
+        try:
+            sock.settimeout(120.0)
+            ok, reply = recv_reply(sock)
+            if not ok:
+                raise PeerError(f"{peer.name}: {reply.get('error', 'upload refused')}", reply.get("code"))
+            for h, size, path in items:
+                sent = 0
+                with open(path, "rb") as f:
+                    while sent < size:
+                        chunk = f.read(min(CHUNK, size - sent))
+                        if not chunk:
+                            raise PeerError(f"{path} shrank while it was being sent")
+                        sock.sendall(chunk)
+                        sent += len(chunk)
+                        progress(len(chunk))
+            ok, reply = recv_reply(sock)
+            if not ok:
+                raise PeerError(f"{peer.name}: {len(reply.get('bad', []))} file(s) changed while being sent")
+        except ProtocolError as e:
+            raise PeerError(f"{peer.name}: {e}")
+        finally:
+            sock.close()
+
+    def submit(self, peer, job: Job) -> socket.socket:
+        """Send a job; returns the socket its events stream on (see events())."""
+        return self._open(peer.ip, peer.port, b"J", {"job": job.to_dict()})
+
+    def attach(self, peer, job_id: str, token: str, offset: int) -> socket.socket:
+        return self._open(peer.ip, peer.port, b"A", {"job_id": job_id, "token": token, "offset": offset})
+
+    def events(self, sock: socket.socket, received: list[int]) -> Iterator[tuple[str, object]]:
+        """Yield (kind, data) until the result; raises ConnectionLost if the stream drops.
+
+        kinds: out/err (str), status/checkpoint/note (dict), result (JobResult, last).
+        received[0] counts events seen, to re-attach from the right place.
+        """
+        names = {b"O": "out", b"E": "err", b"S": "status", b"C": "checkpoint"}
+        while True:
+            kind = self._recv(sock, 1)
+            if kind == b"H":
+                continue
+            data = self._recv_frame(sock)
+            if kind in (b"O", b"E"):
+                received[0] += 1
+                yield names[kind], data.decode("utf-8", errors="replace")
+            elif kind in (b"S", b"C"):
+                received[0] += 1
+                yield names[kind], json.loads(data.decode())
+            elif kind == b"N":
+                note = json.loads(data.decode())
+                received[0] = int(note.get("skipped_to", received[0]))
+                yield "note", note
+            elif kind == b"R":
+                yield "result", JobResult.from_dict(json.loads(data.decode()))
+                return
+            else:
+                raise ConnectionLost(f"unexpected message {kind!r} from peer")
+
+    def _recv(self, sock: socket.socket, n: int) -> bytes:
+        try:
+            data = recv_exactly(sock, n)
         except socket.timeout:
             raise ConnectionLost(f"no data for {int(READ_TIMEOUT)}s")
         except OSError as e:
-            raise ConnectionLost(str(e))
+            raise ConnectionLost(str(e) or type(e).__name__)
         if data is None:
             raise ConnectionLost("peer closed the connection")
         return data
 
-    def _signed(self, subject: str, body: dict) -> bytes:
-        """JSON payload signed with the group secret over `subject`."""
-        timestamp = time.time()
-        body = dict(body)
-        body["requester"] = self.config.name
-        body["auth"] = {
-            "hmac": compute_auth_hmac(subject, timestamp, self.config.group_secret),
-            "timestamp": timestamp,
-        }
-        return json.dumps(body).encode()
-
-    def _recv_exactly(self, sock: socket.socket, n: int) -> Optional[bytes]:
-        """Receive exactly n bytes from socket."""
-        data = b""
-        while len(data) < n:
-            chunk = sock.recv(n - len(data))
-            if not chunk:
-                return None
-            data += chunk
+    def _recv_frame(self, sock: socket.socket) -> bytes:
+        try:
+            data = recv_frame(sock)
+        except socket.timeout:
+            raise ConnectionLost(f"no data for {int(READ_TIMEOUT)}s")
+        except (OSError, ProtocolError) as e:
+            raise ConnectionLost(str(e) or type(e).__name__)
+        if data is None:
+            raise ConnectionLost("peer closed the connection")
         return data
 
-    def kill_job(self, peer: Peer, job_id: str, timeout: int = 10) -> bool:
+    def fetch(self, peer, job_id: str, token: str, h: str, store: BlobStore) -> None:
+        """Download one of a job's output/checkpoint blobs into store (raises on failure)."""
+        if store.has(h):
+            return
+        sock = self._open(peer.ip, peer.port, b"G", {"job_id": job_id, "token": token, "hash": h})
+        try:
+            sock.settimeout(120.0)
+            status = recv_exactly(sock, 1)
+            if status == b"0":
+                reply = json.loads((recv_frame(sock) or b"{}").decode())
+                raise PeerError(f"{peer.name}: {reply.get('error', 'not available')}")
+            if status != b"1":
+                raise PeerError(f"{peer.name}: connection closed")
+            size = int.from_bytes(recv_exactly(sock, 8) or b"\0" * 8, "big")
+            if not store.put_stream(h, size, sock.recv):
+                raise PeerError(f"{peer.name}: downloaded file was damaged")
+        finally:
+            sock.close()
+
+    def kill_job(self, peer, job_id: str, token: str, timeout: int = 10) -> bool:
         """Ask a peer to kill a job you sent. Returns True if it was killed."""
         try:
-            sock = socket.create_connection((peer.ip, peer.port), timeout=timeout)
+            sock = self._open(peer.ip, peer.port, b"K", {"job_id": job_id, "token": token}, timeout)
         except OSError:
             return False
         try:
-            payload = self._signed(job_id, {"job_id": job_id})
-            sock.sendall(b'K' + len(payload).to_bytes(4, "big") + payload)
-            return sock.recv(1) == b'1'
-        except Exception:
+            return sock.recv(1) == b"1"
+        except OSError:
             return False
         finally:
             sock.close()
 
-    def list_jobs(self, peer: Peer, timeout: int = 10) -> Optional[list[dict]]:
-        """List jobs on a peer (running and recently finished), or None on error."""
+    def list_jobs(self, peer, timeout: int = 10) -> Optional[list[dict]]:
+        """Jobs on a peer (running and recently finished), or None on error."""
         try:
-            sock = socket.create_connection((peer.ip, peer.port), timeout=timeout)
-        except OSError:
+            return self._call(peer, b"L", {}, timeout).get("jobs", [])
+        except (OSError, PeerError, ProtocolError, ValueError):
             return None
-        try:
-            payload = self._signed("list", {})
-            sock.sendall(b'L' + len(payload).to_bytes(4, "big") + payload)
-
-            if sock.recv(1) != b'1':
-                return None
-            length_bytes = self._recv_exactly(sock, 4)
-            if not length_bytes:
-                return None
-            response_data = self._recv_exactly(sock, int.from_bytes(length_bytes, "big"))
-            if not response_data:
-                return None
-            return json.loads(response_data.decode()).get("jobs", [])
-        except Exception:
-            return None
-        finally:
-            sock.close()

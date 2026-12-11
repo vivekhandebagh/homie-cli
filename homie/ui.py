@@ -166,6 +166,7 @@ def create_peers_table(peers: list[Peer]) -> Table:
     table.add_column("CPU", justify="right")
     table.add_column("RAM", justify="right")
     table.add_column("GPU", style="yellow")
+    table.add_column("RUNS", style="dim")
     table.add_column("STATUS", justify="center")
 
     for peer in sorted(peers, key=lambda p: p.name):
@@ -174,15 +175,30 @@ def create_peers_table(peers: list[Peer]) -> Table:
         cpu_bar = "▓" * cpu_blocks + "░" * (4 - cpu_blocks)
 
         # Status indicator
-        if peer.status == "idle":
+        if peer.proto < 2:
+            status = Text("● old version", style="red")
+        elif peer.status == "idle":
             status = Text("● idle", style="green")
+        elif peer.status == "draining":
+            status = Text("● stopping", style="red")
         else:
             status = Text("● busy", style="yellow")
 
         # GPU display
-        gpu = peer.gpu_name if peer.gpu_name else "-"
+        gpu = peer.gpu_label or "-"
         if peer.gpu_memory_free_gb:
-            gpu = f"{peer.gpu_name} ({peer.gpu_memory_free_gb:.1f}G free)"
+            gpu = f"{gpu} ({peer.gpu_memory_free_gb:.1f}G free)"
+
+        # What kinds of jobs it takes
+        caps = []
+        if peer.docker:
+            caps.append("docker+cuda" if peer.gpu_passthrough else "docker")
+        if peer.native:
+            caps.append("native+mps" if peer.accelerator == "mps" else "native")
+        if peer.network_jobs:
+            caps.append("net")
+        if peer.envs:
+            caps.append(f"{len(peer.envs)} env")
 
         table.add_row(
             peer.name,
@@ -190,6 +206,7 @@ def create_peers_table(peers: list[Peer]) -> Table:
             f"{peer.cpu_percent_used:3.0f}% {cpu_bar}",
             f"{peer.ram_free_gb:.1f} GB",
             gpu,
+            " ".join(caps) or "-",
             status,
         )
 

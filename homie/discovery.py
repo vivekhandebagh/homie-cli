@@ -6,64 +6,14 @@ import json
 import socket
 import threading
 import time
-from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-from .config import HomieConfig
+from .config import HomieConfig, homie_dir
+from .protocol import PROTO_VERSION
+from .scheduler import Peer, peer_cache_file, pick_best_peer  # noqa: F401 (Peer re-exported)
 from .utils import get_local_ip, get_system_stats
 
-
-@dataclass
-class Peer:
-    """A peer on the network."""
-
-    name: str
-    ip: str
-    port: int
-    cpu_percent_used: float
-    ram_free_gb: float
-    ram_total_gb: float
-    gpu_name: Optional[str]
-    gpu_memory_free_gb: Optional[float]
-    status: str  # "idle" or "busy"
-    last_seen: float = field(default_factory=time.time)
-
-    @property
-    def is_alive(self) -> bool:
-        """Check if peer is still alive (seen within timeout)."""
-        return time.time() - self.last_seen < 30.0  # 30 sec timeout (more forgiving for flaky wifi)
-
-    def to_dict(self) -> dict:
-        return {
-            "name": self.name,
-            "ip": self.ip,
-            "port": self.port,
-            "cpu_percent_used": self.cpu_percent_used,
-            "ram_free_gb": self.ram_free_gb,
-            "ram_total_gb": self.ram_total_gb,
-            "gpu_name": self.gpu_name,
-            "gpu_memory_free_gb": self.gpu_memory_free_gb,
-            "status": self.status,
-        }
-
-
-def pick_best_peer(peers: list[Peer], require_gpu: bool = False) -> Optional[Peer]:
-    """Pick the idle peer best suited to run a job, or None if none fits."""
-    available = [
-        p for p in peers
-        if p.status == "idle" and (not require_gpu or p.gpu_name)
-    ]
-    if not available:
-        return None
-
-    # Prefer more free RAM and less CPU usage
-    def score(p: Peer) -> float:
-        ram_score = p.ram_free_gb
-        cpu_score = (100 - p.cpu_percent_used) / 100
-        gpu_bonus = 2.0 if p.gpu_name and require_gpu else 0
-        return ram_score * cpu_score + gpu_bonus
-
-    return max(available, key=score)
+MAX_HEARTBEAT_BYTES = 65507
 
 
 def sign_heartbeat(data: dict, secret: str) -> str:
@@ -86,8 +36,10 @@ class Discovery:
         config: HomieConfig,
         on_peer_joined: Optional[Callable[[Peer], None]] = None,
         on_peer_left: Optional[Callable[[Peer], None]] = None,
+        info_fn: Optional[Callable[[], dict]] = None,
     ):
         self.config = config
+        self.info_fn = info_fn  # the worker's status, announced in each heartbeat
         self.on_peer_joined = on_peer_joined
         self.on_peer_left = on_peer_left
 
@@ -168,32 +120,12 @@ class Discovery:
 
     def write_peer_cache(self) -> None:
         """Write current peers to cache file for other commands to read."""
-        import json
-        from pathlib import Path
-
-        peers = self.get_peers()
-        cache_data = {
-            "timestamp": time.time(),
-            "peers": [
-                {
-                    "name": p.name,
-                    "ip": p.ip,
-                    "port": p.port,
-                    "cpu_percent_used": p.cpu_percent_used,
-                    "ram_free_gb": p.ram_free_gb,
-                    "ram_total_gb": p.ram_total_gb,
-                    "gpu_name": p.gpu_name,
-                    "gpu_memory_free_gb": p.gpu_memory_free_gb,
-                    "status": p.status,
-                    "last_seen": p.last_seen,
-                }
-                for p in peers
-            ],
-        }
-
-        cache_file = Path.home() / ".homie" / "peer_cache.json"
+        cache_data = {"timestamp": time.time(), "peers": [p.to_dict() for p in self.get_peers()]}
+        cache_file = peer_cache_file()
         cache_file.parent.mkdir(parents=True, exist_ok=True)
-        cache_file.write_text(json.dumps(cache_data))
+        tmp = cache_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cache_data))
+        tmp.replace(cache_file)
 
     def get_peer(self, name: str) -> Optional[Peer]:
         """Get a specific peer by name."""
@@ -207,43 +139,45 @@ class Discovery:
 
     def _build_heartbeat(self) -> dict:
         """Build heartbeat message."""
-        stats = get_system_stats()
-        return {
-            "name": self.config.name,
-            "ip": get_local_ip(),
-            "port": self.config.worker_port,
-            "cpu_percent_used": stats.cpu_percent_used,
-            "ram_free_gb": round(stats.ram_free_gb, 2),
-            "ram_total_gb": round(stats.ram_total_gb, 2),
-            "gpu_name": stats.gpu_name,
-            "gpu_memory_free_gb": round(stats.gpu_memory_free_gb, 2) if stats.gpu_memory_free_gb else None,
-            "status": self._status,
-            "timestamp": time.time(),
-        }
+        if self.info_fn:
+            hb = dict(self.info_fn())
+        else:
+            stats = get_system_stats()
+            hb = {
+                "name": self.config.name,
+                "ip": get_local_ip(),
+                "port": self.config.worker_port,
+                "proto": PROTO_VERSION,
+                "cpu_percent_used": stats.cpu_percent_used,
+                "ram_free_gb": round(stats.ram_free_gb, 2),
+                "ram_total_gb": round(stats.ram_total_gb, 2),
+                "gpu_name": stats.gpu_name,
+                "gpu_memory_free_gb": round(stats.gpu_memory_free_gb, 2) if stats.gpu_memory_free_gb else None,
+                "status": self._status,
+            }
+        hb["timestamp"] = time.time()
+        return hb
 
     def _load_direct_peers(self) -> None:
         """Load direct peer IPs from ~/.homie/peers file."""
-        from pathlib import Path
-        peers_file = Path.home() / ".homie" / "peers"
+        peers_file = homie_dir() / "peers"
         if peers_file.exists():
             content = peers_file.read_text().strip()
             self._direct_peers = [ip.strip() for ip in content.split("\n") if ip.strip()]
 
     def add_direct_peer(self, ip: str) -> None:
         """Add a direct peer IP and save to file."""
-        from pathlib import Path
         if ip not in self._direct_peers:
             self._direct_peers.append(ip)
-            peers_file = Path.home() / ".homie" / "peers"
+            peers_file = homie_dir() / "peers"
             peers_file.parent.mkdir(parents=True, exist_ok=True)
             peers_file.write_text("\n".join(self._direct_peers) + "\n")
 
     def remove_direct_peer(self, ip: str) -> None:
         """Remove a direct peer IP."""
-        from pathlib import Path
         if ip in self._direct_peers:
             self._direct_peers.remove(ip)
-            peers_file = Path.home() / ".homie" / "peers"
+            peers_file = homie_dir() / "peers"
             if self._direct_peers:
                 peers_file.write_text("\n".join(self._direct_peers) + "\n")
             elif peers_file.exists():
@@ -282,7 +216,7 @@ class Discovery:
         """Listen for heartbeats from other peers."""
         while self._running:
             try:
-                data, addr = self._listen_socket.recvfrom(4096)
+                data, addr = self._listen_socket.recvfrom(MAX_HEARTBEAT_BYTES)
                 self._handle_message(data, addr)
             except socket.timeout:
                 continue
@@ -304,18 +238,10 @@ class Discovery:
             if heartbeat.get("name") == self.config.name:
                 return
 
-            peer = Peer(
-                name=heartbeat["name"],
-                ip=heartbeat["ip"],
-                port=heartbeat["port"],
-                cpu_percent_used=heartbeat["cpu_percent_used"],
-                ram_free_gb=heartbeat["ram_free_gb"],
-                ram_total_gb=heartbeat["ram_total_gb"],
-                gpu_name=heartbeat.get("gpu_name"),
-                gpu_memory_free_gb=heartbeat.get("gpu_memory_free_gb"),
-                status=heartbeat["status"],
-                last_seen=time.time(),
-            )
+            peer = Peer.from_dict(heartbeat, last_seen=time.time())
+            # Trust the address the packet came from over the one it claims
+            if peer.ip in ("", "127.0.0.1") and addr:
+                peer.ip = addr[0]
 
             with self._lock:
                 is_new = peer.name not in self._peers

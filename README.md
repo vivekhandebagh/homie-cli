@@ -37,110 +37,132 @@ homie up
 # See who's online
 homie peers
 
-# Run a script on a friend's machine
-homie run train.py --epochs 10
+# Run a script on a friend's machine (homie's options before the script, the script's after)
+homie run --gpu train.py --epochs 10
 ```
 
 ## Features
 
-- **Auto-discovery** - Finds peers automatically via UDP broadcast
-- **Secure execution** - Jobs run in Docker containers with resource limits
-- **GPU support** - Pass `--gpu` to run on a machine with a GPU
-- **Beautiful CLI** - Live dashboard showing all peers and their resources
-- **Simple auth** - Shared secret keeps random devices out
+- **One command** - `homie run --gpu train.py` ships your project, installs its requirements, and runs it on the best free machine
+- **Only sends what changed** - files are cached by content on each peer, so re-runs upload almost nothing and a dataset goes to each peer once
+- **Survives machines leaving** - checkpoints stream back to you as they're saved; if a friend shuts their laptop, the run continues on another peer from the latest checkpoint
+- **Runs in the background** - Ctrl+C or closing the terminal doesn't stop a run; `homie runs` and `homie logs` pick it back up
+- **Sweeps and sharding** - `homie map` runs many copies across the network
+- **Sandboxed** - jobs run in locked-down Docker containers with no network and resource limits
+- **GPUs** - NVIDIA through Docker; Apple Silicon GPUs through opt-in native runs
 
 ## Commands
 
 | Command | Description |
 |---------|-------------|
-| `homie up` | Start daemon (discovery + worker) |
-| `homie up -f` | Start with live dashboard |
-| `homie peers` | List all peers on network |
-| `homie run script.py` | Run on best available peer |
-| `homie run -n raj script.py` | Run on specific peer |
-| `homie run --gpu train.py` | Run on peer with GPU |
-| `homie run -f data.csv script.py` | Include additional files |
-| `homie run -f src/ train.py` | Include a whole folder (layout is kept) |
-| `homie attach <job_id>` | Re-attach to a job you sent: replay output, collect files |
-| `homie ps` | List running (and finished, uncollected) jobs on peers |
-| `homie kill <job_id>` | Kill a job you sent |
-| `homie config` | Show current configuration |
-| `homie whoami` | Show your identity |
+| `homie up` | Start daemon (discovery + worker) with live dashboard |
+| `homie serve` | Same without the dashboard (servers, cloud GPUs, systemd) |
+| `homie peers` | List peers, their GPUs and what they accept |
+| `homie run train.py [args...]` | Run on the best free peer and follow it |
+| `homie run --gpu train.py --epochs 3` | Needs an NVIDIA GPU (`--gpu-mem 16` for 16 GB free); `--epochs 3` goes to the script |
+| `homie run --gpu-type mps train.py` | Needs an Apple GPU (`any` for either) |
+| `homie run --data ./data train.py` | Mount a dataset read-only at `$HOMIE_DATA_DIR` |
+| `homie run --detach train.py` | Start it and return |
+| `homie run -p raj train.py` | Run only on raj's machine |
+| `homie map --shards 8 job.py` | Run 8 copies (`$HOMIE_SHARD_INDEX` / `$HOMIE_SHARD_COUNT`) |
+| `homie map --args-file sweep.txt train.py` | One run per line of arguments |
+| `homie runs` | Your runs: status, peer, attempt, checkpoints |
+| `homie logs <run>` | Show / follow a run's output |
+| `homie kill <run>` | Stop a run |
+| `homie pull <run>` | Copy a run's checkpoints out |
+| `homie resume <run>` | Restart a run's background process (after a reboot) |
+| `homie ps` | Jobs running on peers |
+| `homie config` | Show or change what your machine shares |
+
+Homie's options go before the script; everything after the script name goes to the script, like `python` or `docker run`.
 
 ## Example Session
 
 ```bash
-# Terminal 1 - raj's machine
+# Terminal 1 - raj's machine (has the GPU)
 $ homie up
-╭──────────────────────────────────────╮
-│  🏠 HOMIE COMPUTE                    │
-│  Name: raj                           │
-│  IP: 192.168.1.42                    │
-│  CPU: 8 cores │ RAM: 32 GB           │
-│  GPU: RTX 3080 (10 GB)               │
-╰──────────────────────────────────────╯
-  ✓ Docker sandbox ready
-  ✓ Discovery broadcasting
-  ✓ Worker listening
 
 # Terminal 2 - your machine
 $ homie peers
-╭────────────────────────────────────────────────────────╮
-│                  🏠 HOMIES ON NETWORK                  │
-├──────────┬──────────────┬───────┬────────┬────────────┤
-│ NAME     │ IP           │ CPU   │ RAM    │ GPU        │
-├──────────┼──────────────┼───────┼────────┼────────────┤
-│ raj      │ 192.168.1.42 │ 23% ▓░│ 24.1GB │ RTX 3080   │
-│ mike     │ 192.168.1.43 │ 12% ░░│ 8.2 GB │ -          │
-╰──────────┴──────────────┴───────┴────────┴────────────╯
+  NAME   IP            CPU        RAM      GPU                       RUNS              STATUS
+  raj    192.168.1.42  23% ░░░░   24.1 GB  RTX 3080 (9.2G free)      docker+cuda       ● idle
+  mike   192.168.1.43  12% ░░░░   8.2 GB   Apple M3 Pro              native+mps        ● idle
 
-$ homie run train.py --epochs 10
-╭─ Sending to raj (best available) ────────────────────╮
-│ Job ID: a1b2c3d4                                     │
-│ Script: train.py                                     │
-╰──────────────────────────────────────────────────────╯
-
-[raj] Loading data...
-[raj] Epoch 1/10 - loss: 0.452
-[raj] Epoch 2/10 - loss: 0.321
+$ homie run --gpu --data ./data train.py --epochs 10
+Run 3f9a1c2e  12 file(s), 48.2 KB · 3 requirement(s) · data: 2 file(s), 1.2 GB
+● Uploading 14 file(s) (1.2 GB) to raj
+  raj build │ Successfully installed torch-2.3.1 ...
+▶ Running on raj, attempt 1
+[raj] epoch 1/10 loss 0.452
+💾 checkpoint saved locally: ckpt.pt (44.6 MB)
+⚠ raj is shutting down. Continuing elsewhere from checkpoints (1 file(s), e.g. ckpt.pt)
+● Uploading 1 file(s) (44.6 MB) to sam
+▶ Running on sam, attempt 2 from checkpoint
+[sam] resumed at epoch 2
 ...
-[raj] ✓ Saved model.pt
-
-╭─ Job Complete ───────────────────────────────────────╮
-│ Runtime: 3m 24s                                      │
-│ Downloaded: model.pt                                 │
-╰──────────────────────────────────────────────────────╯
+✓ Done in 41m12s (after 2 attempts)
+Saved: model.pt, metrics.json
 ```
 
 ## Requirements
 
 - Python 3.10+
 - Docker (for running jobs securely)
-- Same local network as your friends
+- Same local network as your friends, or a VPN like Tailscale (see REMOTE_SETUP.md)
 
 ## How It Works
 
-1. **Discovery**: Peers broadcast their existence via UDP every 2 seconds
-2. **Authentication**: Heartbeats are signed with a shared group secret
-3. **Job submission**: You send code to a peer over TCP
-4. **Sandboxed execution**: Code runs in a Docker container with:
-   - No network access
-   - Limited CPU/RAM
-   - Isolated filesystem
-   - Non-root user
-5. **Results**: Output streams back, files are transferred when done
+1. **Discovery**: Peers broadcast signed heartbeats via UDP every 2 seconds, saying what they offer (GPU, Docker, cached environments and datasets, whether they're busy).
+2. **Packaging**: `homie run` collects the script's project (the nearest folder with `.git`, `pyproject.toml` or `requirements.txt`), skipping anything in `.gitignore` / `.homieignore`, and stores every file by its SHA-256.
+3. **Scheduling**: The best idle peer that can run the job is picked, preferring ones that already have its environment and data. If none is free, the run waits in line.
+4. **Transfer**: The peer says which files it's missing, and only those are sent. Every request is signed with the group secret.
+5. **Environment**: `requirements.txt` (or `pyproject.toml` dependencies) is installed into an image built once per peer and reused.
+6. **Sandboxed execution**: Code runs in a Docker container with no network access, limited CPU/RAM/processes, a read-only system, and a non-root user.
+7. **Results**: Output streams back live; checkpoints are copied back as they're saved; files the script creates or changes are saved into your project when it ends.
 
-### Files and folders
+Every run has a small background process on your machine (its *supervisor*) that does the waiting, uploading, following and rescheduling. `homie run` just shows what it's doing, so Ctrl+C only stops the display.
 
-- The script's folder is the job's root. Anything passed with `-f` keeps its path relative to the script, so `homie run proj/train.py -f proj/src` gives the job `train.py` and `src/...`, and `from src.model import X` works.
-- The job folder is mounted at the image's `WORKDIR` (or `/workspace`). Whatever the image baked into that folder (code, configs) is copied in first, so it stays visible next to your script.
-- Every file the job creates or changes in its folder is sent back and saved under your current folder, keeping subfolders (`out/model.pt`).
-- A job message is capped at 100 MB, so put large datasets and pretrained weights in the Docker image (ideally outside `WORKDIR`, e.g. `/data`, so they aren't copied for every job).
-- Containers have no network, so dependencies must be in the image. `HOME` is `/tmp`, so library caches work.
+### Writing a job
 
-### Long jobs and dropped connections
+Your script runs with the same folder layout as on your machine, from the same working folder. Homie sets:
 
-The job runs on the peer independently of your connection. The peer sends a keepalive every 15s, so quiet stretches (a slow epoch) are fine. If your connection drops, `homie run` re-attaches automatically for up to 10 minutes, picking up where it left off. If your laptop sleeps or you quit, run `homie attach <job_id>` later: finished results are kept on the peer for an hour (`result_retention`).
+| Variable | Meaning |
+|----------|---------|
+| `HOMIE_CHECKPOINT_DIR` | Save checkpoints here; restored when a run continues on another peer |
+| `HOMIE_RESUMED` | `1` when this attempt starts from an earlier attempt's checkpoints |
+| `HOMIE_DATA_DIR` | The `--data` folder (read-only) |
+| `HOMIE_SHARD_INDEX`, `HOMIE_SHARD_COUNT` | Set by `homie map` |
+| `HOMIE_RUN_ID`, `HOMIE_ATTEMPT` | Which run and which try this is |
+
+To survive peers leaving, load the latest checkpoint at start and save every so often, writing to a temporary name and renaming so a half-written file is never picked up:
+
+```python
+import os, torch
+ckpt_dir = os.environ.get("HOMIE_CHECKPOINT_DIR", "checkpoints")
+path = os.path.join(ckpt_dir, "ckpt.pt")
+start_epoch = 0
+if os.path.exists(path):
+    state = torch.load(path)
+    model.load_state_dict(state["model"]); opt.load_state_dict(state["opt"])
+    start_epoch = state["epoch"] + 1
+
+for epoch in range(start_epoch, epochs):
+    train_one_epoch()
+    torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "epoch": epoch}, path + ".tmp")
+    os.replace(path + ".tmp", path)
+```
+
+When a peer is shut down with Ctrl+C (`homie up`) or SIGTERM (`homie serve`), the job gets SIGTERM and 30 seconds (`preempt_grace_seconds`) to save before it's stopped. If a peer vanishes without warning, the run continues from the last checkpoint that reached you, once the peer has been unreachable for 90 seconds (`--lost-after`).
+
+Device code is up to you. A peer picked for `--gpu-type mps` runs your script natively on macOS, so use `torch.device("mps")` there (`"cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"` covers every case).
+
+### Files, data and dependencies
+
+- Anything ignored by `.gitignore` or `.homieignore` isn't sent. Use `-f path` to send something anyway.
+- Big inputs belong in `--data`: they're sent to each peer once, kept in its cache, and mounted read-only rather than copied per job.
+- `requirements.txt` is installed with internet access in a one-time build; the job itself runs offline. `--no-deps` skips it. Ask for `--net` if the job needs the internet while it runs (only peers that allow it will take the job).
+- The image is `python:3.11-slim` unless you pick one with `--image` or `--env`. NVIDIA GPU jobs work on it too: PyTorch's pip wheels bring their own CUDA libraries.
+- Files the job writes outside `HOMIE_CHECKPOINT_DIR` come back into your project when it ends.
 
 ## Security
 
@@ -148,10 +170,17 @@ This is designed for **trusted friends on a trusted network**. The security mode
 
 | What's Protected | How |
 |------------------|-----|
-| Random devices joining | Group secret (HMAC) |
-| Malicious code damaging host | Docker container isolation |
-| Resource exhaustion | CPU, RAM, process limits |
-| Network exfiltration | No network in container |
+| Random devices joining | Group secret (HMAC over every request and heartbeat) |
+| Tampered code or files in transit | Requests are signed in full; files are checked against their SHA-256 |
+| Malicious code damaging host | Docker container isolation (read-only system, no capabilities, non-root) |
+| Resource exhaustion | CPU, RAM, process limits, disk cache limit |
+| Network exfiltration | No network in the container, unless the owner allows `--net` jobs |
+
+Things to know:
+
+- Dependency builds run `pip install` with internet access (inside a Docker build, not on your machine). Turn them off with `homie config --no-builds`.
+- `homie config --allow-native` lets jobs run **outside Docker**, as your user, with your files and network. It's the only way to share an Apple GPU, and only makes sense with people whose code you'd run yourself.
+- Results coming back are not signed, and traffic isn't encrypted. Use Tailscale or WireGuard between houses (see REMOTE_SETUP.md).
 
 **⚠️ Only run this on networks you trust with people you trust.**
 
@@ -166,11 +195,19 @@ discovery_port: 5555
 worker_port: 5556
 container_cpu_limit: 2.0
 container_memory_limit: 4g
-container_timeout: 600        # seconds, 0 = no limit
+container_timeout: 86400      # seconds, 0 = no limit
 container_pids_limit: 512     # processes + threads per job
 max_concurrent_jobs: 1        # extra jobs are refused while busy
-result_retention: 3600        # seconds to keep finished results for attach
+result_retention: 3600        # seconds to keep finished results for re-attaching
+allow_builds: true            # build dependency environments (pip, with internet)
+allow_network_jobs: false     # let --net jobs reach the internet
+allow_native_runs: false      # run jobs outside Docker (Apple GPUs); trusted friends only
+cache_max_gb: 30              # cached code, data and checkpoints
+checkpoint_poll_seconds: 10   # how often checkpoints are synced back
+preempt_grace_seconds: 30     # time a job gets to save when you shut down
 ```
+
+`HOMIE_HOME` moves everything (config, cache, runs) out of `~/.homie`, e.g. to run two peers on one machine.
 
 ### Setting Resource Limits
 
@@ -183,7 +220,7 @@ homie config --cpu 4
 # Set memory limit (e.g., 4g, 8g, 16g)
 homie config --memory 8g
 
-# Set job timeout in seconds (default: 600 = 10 min, 0 = no limit)
+# Set job timeout in seconds (default: 86400 = 1 day, 0 = no limit)
 homie config --timeout 1800
 
 # Run more than one job at a time

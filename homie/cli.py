@@ -8,20 +8,18 @@ from pathlib import Path
 import click
 from rich.console import Console
 
+from typing import Optional
+
 from . import __version__
 from .client import Client
-from .config import get_or_create_config, save_config, HomieConfig
-from .discovery import Discovery, Peer, pick_best_peer
-from .jobs import create_job
+from .config import HomieConfig, get_or_create_config, homie_dir, save_config
+from .discovery import Discovery, Peer
+from .scheduler import PeerSource, read_peer_cache, static_peer_addresses
 from .ui import (
     LiveDashboard,
     console,
     create_history_table,
     print_history_summary,
-    print_job_complete,
-    print_job_error,
-    print_job_output,
-    print_job_start,
     print_peers_table,
 )
 from .utils import get_local_ip
@@ -110,23 +108,22 @@ def env_remove(name: str):
 @cli.command()
 @click.option("--name", "-n", default=None, help="Your display name")
 def up(name: str):
-    """Start the Homie daemon (discovery + worker)."""
+    """Start the Homie daemon (discovery + worker).
+
+    Ctrl+C stops it gracefully: running jobs get time to save a checkpoint
+    and continue on another peer. Press Ctrl+C twice to stop immediately.
+    """
     config = get_or_create_config()
 
     if name:
         config.name = name
         save_config(config)
 
-    ip = get_local_ip()
-
-    # Create worker
     worker = Worker(config)
+    console.print("[dim]Checking Docker and GPUs...[/]")
+    worker.probe()
+    docker_ok, gpu_ok = bool(worker.docker_ok), bool(worker.gpu_ok)
 
-    # Check Docker availability
-    docker_ok = worker.is_docker_available()
-    gpu_ok = worker.has_gpu_support() if docker_ok else False
-
-    # Create discovery with callbacks
     def on_peer_joined(peer: Peer):
         dashboard.add_event(f"[green]{peer.name}[/] joined ({peer.ip})")
 
@@ -140,22 +137,95 @@ def up(name: str):
         config,
         on_peer_joined=on_peer_joined,
         on_peer_left=on_peer_left,
+        info_fn=worker.status_info,
+    )
+    worker.on_status_changed = on_status_changed
+    worker.on_job_started = lambda job: dashboard.add_event(f"[yellow]{job.sender}[/] started {job.entry}")
+    worker.on_job_completed = lambda r: dashboard.add_event(
+        f"job {r.job_id} " + ("[green]finished[/]" if r.ok else f"[red]ended[/] ({r.error_code or r.exit_code})")
     )
 
-    worker.on_status_changed = on_status_changed
-
-    # Start services
+    # Created before the worker starts: its callbacks write to the dashboard
+    dashboard = LiveDashboard(config.name, discovery, worker, docker_ok, gpu_ok)
     discovery.start()
     worker.start()
-
-    # Run live dashboard
-    dashboard = LiveDashboard(config.name, discovery, worker, docker_ok, gpu_ok)
     dashboard.run()
 
-    # Cleanup
     console.print("\n[dim]Shutting down...[/]")
+    try:
+        worker.drain(on_progress=lambda m: console.print(f"[yellow]{m}[/]"))
+    except KeyboardInterrupt:
+        console.print("[red]Stopping jobs immediately[/]")
+        for state in worker.get_running_jobs():
+            worker.kill_job(state.job.job_id)
     discovery.stop()
     worker.stop()
+
+
+@cli.command()
+@click.option("--name", "-n", default=None, help="Name to announce (saved to config)")
+@click.option("--port", type=int, default=None, help="Worker port (saved to config)")
+@click.option("--no-discovery", is_flag=True, help="Don't broadcast; peers reach this machine via HOMIE_STATIC_PEERS")
+def serve(name: Optional[str], port: Optional[int], no_discovery: bool):
+    """Run the worker without the dashboard (servers, cloud GPUs, systemd).
+
+    SIGTERM or Ctrl+C stops it gracefully, like 'homie up'.
+    """
+    import signal
+    import threading
+
+    config = get_or_create_config()
+    if name or port:
+        if name:
+            config.name = name
+        if port:
+            config.worker_port = port
+        save_config(config)
+
+    log_lock = threading.Lock()
+
+    def log(msg: str) -> None:
+        with log_lock:
+            sys.stdout.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
+            sys.stdout.flush()
+
+    worker = Worker(config)
+    worker.probe()
+    worker.on_job_started = lambda job: log(f"job {job.job_id} from {job.sender}: {job.entry} (attempt {job.attempt}, {job.runtime})")
+    worker.on_job_completed = lambda r: log(
+        f"job {r.job_id} ended: exit {r.exit_code}" + (f", {r.error_code}: {r.error}" if r.error_code else "")
+    )
+    discovery = None
+    if not no_discovery:
+        discovery = Discovery(config, info_fn=worker.status_info,
+                              on_peer_joined=lambda p: log(f"peer {p.name} joined ({p.ip})"),
+                              on_peer_left=lambda p: log(f"peer {p.name} left"))
+        worker.on_status_changed = discovery.set_status
+        discovery.start()
+    worker.start()
+    info = worker.status_info()
+    if worker.gpu_ok:
+        gpu = f"{info['gpu_name']} via Docker"
+    elif config.allow_native_runs and info["accelerator"]:
+        gpu = f"{info['gpu_name']} (native runs)"
+    else:
+        gpu = "no GPU shared"
+    log(f"{config.name} serving on port {config.worker_port} (docker: {'yes' if worker.docker_ok else 'no'}, {gpu})")
+
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    try:
+        while not stop.wait(1.0):
+            if discovery:
+                discovery.write_peer_cache()
+    except KeyboardInterrupt:
+        pass
+    log("shutting down")
+    worker.drain(on_progress=log)
+    if discovery:
+        discovery.stop()
+    worker.stop()
+    log("stopped")
 
 
 @cli.command()
@@ -165,334 +235,312 @@ def down():
     console.print("[yellow]Use Ctrl+C to stop the daemon running in another terminal.[/]")
 
 
+def _find_peers(config, wait: int = 3) -> list:
+    """Peers from a running daemon, HOMIE_STATIC_PEERS, or a short discovery scan."""
+    if read_peer_cache() is None and static_peer_addresses() is None:
+        console.print(f"[dim]Discovering peers for {wait} seconds... (faster with 'homie up' running)[/]")
+    source = PeerSource(config)
+    try:
+        peers = source.peers()
+        if read_peer_cache() is None and static_peer_addresses() is None and wait > 3:
+            time.sleep(wait - 3)
+            peers = source.peers()
+        return peers
+    finally:
+        source.close()
+
+
 @cli.command()
 @click.option("--wait", "-w", default=3, help="Seconds to wait for discovery")
 def peers(wait: int):
     """List all peers on the network."""
     config = get_or_create_config()
-
-    # First, try to read from the peer cache file (written by homie up)
-    peer_cache = Path.home() / ".homie" / "peer_cache.json"
-    if peer_cache.exists():
-        import json
-        try:
-            cache_data = json.loads(peer_cache.read_text())
-            cache_age = time.time() - cache_data.get("timestamp", 0)
-            if cache_age < 10:  # Cache is fresh (less than 10 seconds old)
-                peer_list = [
-                    Peer(
-                        name=p["name"],
-                        ip=p["ip"],
-                        port=p["port"],
-                        cpu_percent_used=p["cpu_percent_used"],
-                        ram_free_gb=p["ram_free_gb"],
-                        ram_total_gb=p["ram_total_gb"],
-                        gpu_name=p.get("gpu_name"),
-                        gpu_memory_free_gb=p.get("gpu_memory_free_gb"),
-                        status=p["status"],
-                        last_seen=p.get("last_seen", time.time()),
-                    )
-                    for p in cache_data.get("peers", [])
-                ]
-                console.print()
-                print_peers_table(peer_list)
-                return
-        except Exception:
-            pass
-
-    # Fallback: do our own discovery (works if homie up isn't running)
-    console.print(f"[dim]Discovering peers for {wait} seconds...[/]")
-    console.print(f"[dim](For faster results, run 'homie up' in another terminal)[/]")
-
-    discovery = Discovery(config)
-    discovery.start(listen=False)
-
-    time.sleep(wait)
-
-    peer_list = discovery.get_peers()
-    discovery.stop()
-
+    peer_list = _find_peers(config, wait)
     console.print()
     print_peers_table(peer_list)
 
 
-def _get_peers_from_cache(config) -> list:
-    """Try to get peers from cache file."""
-    import json
-    peer_cache = Path.home() / ".homie" / "peer_cache.json"
-    if peer_cache.exists():
-        try:
-            cache_data = json.loads(peer_cache.read_text())
-            cache_age = time.time() - cache_data.get("timestamp", 0)
-            if cache_age < 10:  # Cache is fresh
-                return [
-                    Peer(
-                        name=p["name"],
-                        ip=p["ip"],
-                        port=p["port"],
-                        cpu_percent_used=p["cpu_percent_used"],
-                        ram_free_gb=p["ram_free_gb"],
-                        ram_total_gb=p["ram_total_gb"],
-                        gpu_name=p.get("gpu_name"),
-                        gpu_memory_free_gb=p.get("gpu_memory_free_gb"),
-                        status=p["status"],
-                        last_seen=p.get("last_seen", time.time()),
-                    )
-                    for p in cache_data.get("peers", [])
-                ]
-        except Exception:
-            pass
-    return None
+# ============================================================================
+# Running things
+# ============================================================================
+
+def _run_options(f):
+    """Options shared by `run` and `map`."""
+    options = [
+        click.option("--gpu", is_flag=True, help="Needs a GPU (NVIDIA through Docker unless --gpu-type says otherwise)"),
+        click.option("--gpu-type", type=click.Choice(["cuda", "mps", "any"]), default="cuda", show_default=True,
+                     help="cuda: NVIDIA in Docker; mps: Apple GPU (native runs); any: either"),
+        click.option("--gpu-mem", type=float, default=0.0, help="GB of free GPU memory needed"),
+        click.option("--data", "-d", "data", default=None, type=click.Path(exists=True),
+                     help="Folder or file mounted read-only at $HOMIE_DATA_DIR (sent once per peer)"),
+        click.option("--net", is_flag=True, help="Needs internet access (only peers that allow it)"),
+        click.option("--peer", "-p", default=None, help="Run only on this peer"),
+        click.option("--env", "-e", "env_name", default=None, help="Use named environment"),
+        click.option("--image", "-i", default=None, help="Base Docker image (overrides --env)"),
+        click.option("--file", "-f", "files", multiple=True, help="Also send this file/folder (even if ignored)"),
+        click.option("--no-deps", is_flag=True, help="Don't install requirements.txt / pyproject dependencies"),
+        click.option("--retries", default=0, help="Retry this many times if the script fails"),
+        click.option("--queue-timeout", default=0, help="Give up if no peer is free for this many seconds (0 = wait)"),
+        click.option("--lost-after", default=90, help="Seconds a peer may be unreachable before resuming elsewhere"),
+        click.option("--quiet-build", is_flag=True, help="Hide dependency install output"),
+    ]
+    for opt in reversed(options):
+        f = opt(f)
+    return f
 
 
-@cli.command()
+def _launch_options(args, **kw) -> "LaunchOptions":
+    from .launch import LaunchOptions
+    return LaunchOptions(
+        args=list(args), gpu=kw["gpu"] or kw["gpu_type"] != "cuda",
+        gpu_type=kw["gpu_type"], gpu_mem=kw["gpu_mem"], data=kw["data"], network=kw["net"],
+        image=kw["image"], env_name=kw["env_name"], peer=kw["peer"], files=list(kw["files"]),
+        no_deps=kw["no_deps"], retries=kw["retries"], queue_timeout=kw["queue_timeout"],
+        lost_after=kw["lost_after"],
+    )
+
+
+@cli.command(context_settings={"ignore_unknown_options": True, "allow_interspersed_args": False})
 @click.argument("script", type=click.Path(exists=True))
-@click.option("--peer", "-p", default=None, help="Run on specific peer (by name)")
-@click.option("--env", "-e", "env_name", default=None, help="Use named environment")
-@click.option("--image", "-i", default=None, help="Use specific Docker image (overrides --env)")
-@click.option("--file", "-f", "files", multiple=True, help="Include additional files")
-@click.option("--gpu", is_flag=True, help="Request GPU for this job")
-@click.option("--wait", "-w", default=3, help="Seconds to wait for peer discovery")
-@click.argument("args", nargs=-1)
-def run(script: str, peer: str, env_name: str, image: str, files: tuple, gpu: bool, wait: int, args: tuple):
-    """Run a script on a peer's machine.
+@_run_options
+@click.option("--detach", is_flag=True, help="Start it and return; follow later with 'homie logs'")
+@click.argument("args", nargs=-1, type=click.UNPROCESSED)
+def run(script: str, args: tuple, detach: bool, quiet_build: bool, **kw):
+    """Run a script on the best free peer.
 
+    Ships the script's project (respecting .gitignore / .homieignore),
+    installs its requirements.txt in a cached environment, streams output,
+    and saves files the script writes back into your project. Anything the
+    script writes to $HOMIE_CHECKPOINT_DIR is copied to you as it's saved; if
+    the peer goes away, the run continues elsewhere from there.
+
+    Homie's options go before the script; everything after it goes to the script.
+
+    \b
     Examples:
-        homie run train.py                    # Uses default env
-        homie run train.py --env ml           # Uses 'ml' env
-        homie run train.py --image python:3.9 # Uses specific image
+        homie run train.py                       # CPU, best free peer
+        homie run --gpu train.py --epochs 10     # --epochs 10 goes to train.py
+        homie run --gpu --data ./data train.py   # data at $HOMIE_DATA_DIR
+        homie run --gpu --detach train.py        # don't wait; see 'homie runs'
     """
+    from .follow import follow
+    from .launch import LaunchError, prepare, start, summary
+
     config = get_or_create_config()
-
-    # Resolve image: --image > --env > default_env
-    if image:
-        resolved_image = image
-    elif env_name:
-        if env_name not in config.envs:
-            console.print(f"[red]Env '{env_name}' not found[/]")
-            console.print("Available envs:", ", ".join(config.envs.keys()) or "(none)")
-            console.print("Create one with: [bold]homie env create <name> <image>[/]")
-            sys.exit(1)
-        resolved_image = config.envs[env_name]
-    else:
-        resolved_image = config.envs.get(config.default_env, "python:3.11-slim")
-
-    # First try to get peers from cache (if homie up is running)
-    cached_peers = _get_peers_from_cache(config)
-
-    if cached_peers:
-        console.print(f"[dim]Using peers from running daemon...[/]")
-        peer_list = cached_peers
-    else:
-        # Fallback: do our own discovery
-        console.print(f"[dim]Discovering peers for {wait} seconds...[/]")
-        console.print(f"[dim](For faster results, run 'homie up' in another terminal)[/]")
-
-        discovery = Discovery(config)
-        discovery.start(listen=False)
-        time.sleep(wait)
-        peer_list = discovery.get_peers()
-        discovery.stop()
-
-    # Select peer
-    if peer:
-        # Find peer by name
-        target_peer = next((p for p in peer_list if p.name == peer), None)
-        if not target_peer:
-            console.print(f"[red]Peer '{peer}' not found[/]")
-            sys.exit(1)
-    else:
-        target_peer = pick_best_peer(peer_list, require_gpu=gpu)
-        if not target_peer:
-            console.print("[red]No available peers found[/]")
-            if gpu:
-                console.print("[dim]Try without --gpu flag, or wait for a peer with GPU[/]")
-            sys.exit(1)
-
-    # Create job
     try:
-        job = create_job(
-            sender=config.name,
-            script_path=script,
-            args=list(args),
-            extra_files=list(files),
-            require_gpu=gpu,
-            image=resolved_image,
-        )
-    except FileNotFoundError as e:
+        spec = prepare(config, script, _launch_options(args, **kw), say=console.print)
+    except LaunchError as e:
         console.print(f"[red]{e}[/]")
         sys.exit(1)
 
-    # Print job start
-    print_job_start(target_peer.name, job.job_id, job.filename, job.args)
+    start(spec)
+    console.print(f"[bold]Run [cyan]{spec.run_id}[/][/]  [dim]{summary(spec)}[/]")
+    if detach:
+        console.print(f"[dim]Running in the background. Follow: homie logs {spec.run_id} · Stop: homie kill {spec.run_id}[/]")
+        return
+    _follow_or_detach([spec.run_id], not quiet_build)
 
-    out = _JobOutput(target_peer.name)
-    client = Client(config)
-    result = client.run_job(
-        target_peer,
-        job,
-        on_stdout=out.stdout,
-        on_stderr=out.stderr,
-        on_reconnect=out.notice,
-    )
-    out.flush()
-    _finish_job(result, target_peer.name)
+
+def _follow_or_detach(run_ids: list[str], show_build: bool = True, from_start: bool = True) -> None:
+    from .follow import follow
+    try:
+        code = follow(run_ids, show_build=show_build, from_start=from_start)
+    except KeyboardInterrupt:
+        ids = " ".join(run_ids) if len(run_ids) <= 3 else f"{run_ids[0]} ..."
+        console.print(
+            f"\n[yellow]Stopped following; the run keeps going.[/] "
+            f"[dim]Follow: homie logs {run_ids[0]} · Stop: homie kill {ids}[/]"
+        )
+        sys.exit(130)
+    sys.exit(code)
+
+
+@cli.command("map", context_settings={"ignore_unknown_options": True, "allow_interspersed_args": False})
+@click.argument("script", type=click.Path(exists=True))
+@_run_options
+@click.option("--shards", "-n", type=int, default=0, help="Run N copies with HOMIE_SHARD_INDEX / HOMIE_SHARD_COUNT set")
+@click.option("--args-file", type=click.Path(exists=True), help="One run per line; each line is that run's arguments")
+@click.option("--detach", is_flag=True, help="Start them and return")
+@click.argument("args", nargs=-1, type=click.UNPROCESSED)
+def map_cmd(script: str, shards: int, args_file: str, detach: bool, args: tuple, quiet_build: bool, **kw):
+    """Run many copies of a script across peers (sweeps, sharded work).
+
+    \b
+    Examples:
+        homie map embed.py --shards 8              # each reads $HOMIE_SHARD_INDEX
+        homie map train.py --args-file sweep.txt   # sweep.txt: "--lr 0.1", "--lr 0.01", ...
+    """
+    import shlex
+    from .jobs import new_id
+    from .launch import LaunchError, prepare, start
+
+    if bool(shards) == bool(args_file):
+        console.print("[red]Give exactly one of --shards N or --args-file FILE[/]")
+        sys.exit(1)
+    if args_file:
+        lines = [l.strip() for l in Path(args_file).read_text().splitlines() if l.strip() and not l.strip().startswith("#")]
+        variants = [list(args) + shlex.split(l) for l in lines]
+    else:
+        variants = [list(args)] * shards
+    if not variants:
+        console.print("[red]Nothing to run[/]")
+        sys.exit(1)
+
+    config = get_or_create_config()
+    group = new_id()
+    run_ids = []
+    n = len(variants)
+    for i, variant in enumerate(variants):
+        opts = _launch_options(variant, **kw)
+        opts.group = group
+        opts.label = f"{i + 1}/{n}"
+        opts.environment = {"HOMIE_SHARD_INDEX": str(i), "HOMIE_SHARD_COUNT": str(n)}
+        try:
+            spec = prepare(config, script, opts, say=console.print if i == 0 else (lambda _: None))
+        except LaunchError as e:
+            console.print(f"[red]{e}[/]")
+            sys.exit(1)
+        start(spec)
+        run_ids.append(spec.run_id)
+    console.print(f"[bold]Started {n} runs[/] [dim](group {group}): {' '.join(run_ids)}[/]")
+    if detach:
+        console.print("[dim]See them with: homie runs[/]")
+        return
+    _follow_or_detach(run_ids, not quiet_build)
 
 
 @cli.command()
-@click.argument("job_id")
-@click.option("--peer", "-p", default=None, help="Peer running the job (default: from your job history)")
-@click.option("--wait", "-w", default=3, help="Seconds to wait for peer discovery")
-def attach(job_id: str, peer: str, wait: int):
-    """Re-attach to a job you sent: replay its output and collect its files.
+@click.argument("run_id")
+@click.option("--no-follow", is_flag=True, help="Print what's there and exit")
+@click.option("--quiet-build", is_flag=True, help="Hide dependency install output")
+def logs(run_id: str, no_follow: bool, quiet_build: bool):
+    """Show a run's output (and keep following it while it runs)."""
+    from .follow import _Printer, _render, print_end
+    from .runs import RunSpec, RunState, read_events, resolve_run
 
-    Use this if 'homie run' was interrupted (laptop slept, Ctrl+C, network
-    dropped). The job keeps running on the peer, and finished results are
-    kept there for an hour by default.
-    """
-    config = get_or_create_config()
-
-    if not peer:
-        from .history import read_history
-        sent = [e for e in read_history(role="mooch") if e.job_id == job_id]
-        if not sent:
-            console.print(f"[red]Job {job_id} isn't in your history. Pass the peer with -p.[/]")
-            sys.exit(1)
-        peer = sent[0].peer
-
-    target_peer = next((p for p in _find_peers(config, wait) if p.name == peer), None)
-    if not target_peer:
-        console.print(f"[red]Peer '{peer}' not found on the network[/]")
+    rid = resolve_run(run_id)
+    if not rid:
+        console.print(f"[red]No run matching '{run_id}' (see 'homie runs')[/]")
         sys.exit(1)
-
-    console.print(f"[dim]Attaching to job {job_id} on {peer}...[/]")
-    out = _JobOutput(target_peer.name)
-    result = Client(config).attach(
-        target_peer, job_id, on_stdout=out.stdout, on_stderr=out.stderr, on_reconnect=out.notice
-    )
-    out.flush()
-    _finish_job(result, target_peer.name)
-
-
-class _JobOutput:
-    """Prints a job's streamed output line by line, prefixed with the peer name.
-
-    Chunks can split lines anywhere, so partial lines are held until they're
-    complete. Output is printed without Rich markup so text like "[red]" in a
-    job's logs shows up literally.
-    """
-
-    def __init__(self, peer_name: str):
-        self.peer_name = peer_name
-        self._partial = {"stdout": "", "stderr": ""}
-
-    def _emit(self, stream: str, line: str) -> None:
-        from rich.text import Text
-        text = Text(f"[{self.peer_name}] ", style="dim")
-        text.append(line, style="red" if stream == "stderr" else "")
-        console.print(text)
-
-    def _feed(self, stream: str, data: str) -> None:
-        buf = self._partial[stream] + data
-        *lines, self._partial[stream] = buf.split("\n")
-        for line in lines:
-            self._emit(stream, line.rstrip("\r"))
-
-    def stdout(self, data: str) -> None:
-        self._feed("stdout", data)
-
-    def stderr(self, data: str) -> None:
-        self._feed("stderr", data)
-
-    def notice(self, message: str) -> None:
-        console.print(f"[yellow]{message}[/]")
-
-    def flush(self) -> None:
-        for stream, rest in self._partial.items():
-            if rest:
-                self._emit(stream, rest)
-            self._partial[stream] = ""
+    if not no_follow:
+        _follow_or_detach([rid], not quiet_build)
+    events, _ = read_events(rid)
+    p = _Printer()
+    for e in events:
+        end = _render(e, p, not quiet_build)
+        if end:
+            print_end(RunSpec.load(rid), RunState.load(rid), end)
+    p.flush()
 
 
-def _finish_job(result, peer_name: str) -> None:
-    """Save a finished job's files and print its outcome; exits non-zero on failure."""
-    from .jobs import safe_relpath
+@cli.command()
+@click.argument("run_id")
+@click.option("--peer", "-p", default=None, hidden=True)
+@click.option("--wait", "-w", default=3, hidden=True)
+@click.pass_context
+def attach(ctx, run_id: str, peer: str, wait: int):
+    """Follow a run you started (same as 'homie logs')."""
+    ctx.invoke(logs, run_id=run_id, no_follow=False, quiet_build=False)
 
-    output_files = []
-    for filename, content in result.output_files.items():
-        try:
-            rel = safe_relpath(filename)  # never write outside the current folder
-        except ValueError:
-            console.print(f"[yellow]Skipped unsafe output path from {peer_name}: {filename!r}[/]")
-            continue
-        output_path = Path(rel)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_bytes(content)
-        output_files.append(rel)
 
-    if result.error:
-        if output_files:
-            console.print(f"[dim]Saved: {', '.join(output_files)}[/]")
-        print_job_error(result.error)
+@cli.command()
+@click.option("--all", "-a", "show_all", is_flag=True, help="Include old finished runs")
+@click.option("--limit", "-n", default=20, help="How many to show")
+def runs(show_all: bool, limit: int):
+    """List your runs."""
+    from rich.table import Table
+    from .follow import ckpt_summary, status_line
+    from .runs import list_runs
+
+    items = list_runs()
+    if not show_all:
+        cutoff = time.time() - 7 * 86400
+        items = [(s, st) for s, st in items if not (st and st.terminal and s.created < cutoff)]
+    items = items[:limit]
+    if not items:
+        console.print("[dim]No runs yet. Start one with: homie run script.py[/]")
+        return
+    table = Table(box=None, header_style="bold cyan")
+    for col in ("RUN", "SCRIPT", "STATUS", "PEER", "TRY", "CKPTS", "AGE", "DETAIL"):
+        table.add_column(col, overflow="fold" if col == "DETAIL" else "ellipsis", no_wrap=col != "DETAIL")
+    for spec, state in items:
+        status, detail = status_line(spec, state)
+        age = time.time() - spec.created
+        age_s = f"{int(age // 60)}m" if age < 3600 else (f"{int(age // 3600)}h" if age < 86400 else f"{int(age // 86400)}d")
+        script = spec.script + (f" {' '.join(spec.args)}" if spec.args else "")
+        table.add_row(
+            spec.run_id + (f" [dim]{spec.label}[/]" if spec.label else ""),
+            script[:40],
+            status,
+            (state.peer if state else None) or "-",
+            str(state.attempt if state else 1),
+            ckpt_summary(state),
+            age_s,
+            f"[dim]{detail}[/]" if detail else "",
+        )
+    console.print(table)
+
+
+@cli.command()
+@click.argument("run_id")
+def resume(run_id: str):
+    """Restart a run's background process (e.g. after a reboot) and follow it."""
+    from .runs import RunState, resolve_run, spawn_supervisor, supervisor_alive
+
+    rid = resolve_run(run_id)
+    if not rid:
+        console.print(f"[red]No run matching '{run_id}'[/]")
         sys.exit(1)
-    elif result.exit_code != 0:
-        if output_files:
-            console.print(f"[dim]Saved: {', '.join(output_files)}[/]")
-        print_job_error(f"Exit code: {result.exit_code}")
-        sys.exit(result.exit_code)
-    else:
-        print_job_complete(result.runtime_seconds, output_files)
+    state = RunState.load(rid)
+    if state and state.terminal:
+        console.print(f"[yellow]Run {rid} already {state.status}[/]")
+        return
+    if not supervisor_alive(state):
+        spawn_supervisor(rid)
+        console.print(f"[green]✓[/] Resumed run {rid}")
+    _follow_or_detach([rid], from_start=False)
 
 
-def _find_peers(config, wait: int) -> list:
-    """Peers from the running daemon's cache, or a short discovery scan."""
-    cached = _get_peers_from_cache(config)
-    if cached:
-        return cached
-    console.print(f"[dim]Discovering peers for {wait} seconds...[/]")
-    discovery = Discovery(config)
-    discovery.start(listen=False)
-    time.sleep(wait)
-    peers = discovery.get_peers()
-    discovery.stop()
-    return peers
+@cli.command()
+@click.argument("run_id")
+@click.argument("dest", required=False)
+def pull(run_id: str, dest: Optional[str]):
+    """Copy a run's checkpoints to DEST (default ./checkpoints-<run>)."""
+    import shutil
+    from .runs import resolve_run, run_dir
+
+    rid = resolve_run(run_id)
+    if not rid:
+        console.print(f"[red]No run matching '{run_id}'[/]")
+        sys.exit(1)
+    src = run_dir(rid) / "checkpoints"
+    files = [p for p in src.rglob("*") if p.is_file()] if src.exists() else []
+    if not files:
+        console.print(f"[yellow]Run {rid} has no checkpoints[/]")
+        return
+    target = Path(dest or f"checkpoints-{rid}")
+    shutil.copytree(src, target, dirs_exist_ok=True)
+    console.print(f"[green]✓[/] Copied {len(files)} file(s) to {target}")
 
 
 @cli.command()
 @click.option("--peer", "-p", default=None, help="Query specific peer (by name)")
 @click.option("--wait", "-w", default=3, help="Seconds to wait for peer discovery")
 def ps(peer: str, wait: int):
-    """List running jobs on peers."""
+    """List jobs running on peers."""
     config = get_or_create_config()
-
-    # Get peers from cache or discover
-    cached_peers = _get_peers_from_cache(config)
-
-    if cached_peers:
-        peer_list = cached_peers
-    else:
-        console.print(f"[dim]Discovering peers for {wait} seconds...[/]")
-        discovery = Discovery(config)
-        discovery.start(listen=False)
-        time.sleep(wait)
-        peer_list = discovery.get_peers()
-        discovery.stop()
-
+    peer_list = _find_peers(config, wait)
     if not peer_list:
         console.print("[yellow]No peers found[/]")
         return
-
-    # Filter to specific peer if requested
     if peer:
         peer_list = [p for p in peer_list if p.name == peer]
         if not peer_list:
             console.print(f"[red]Peer '{peer}' not found[/]")
             return
 
-    # Query each peer for running jobs
     client = Client(config)
     total_jobs = 0
-
     for p in peer_list:
         jobs = client.list_jobs(p)
         if jobs is None:
@@ -501,86 +549,70 @@ def ps(peer: str, wait: int):
         if not jobs:
             console.print(f"[dim]{p.name}:[/] no jobs")
             continue
-
         console.print(f"[bold]{p.name}[/]:")
         for job in jobs:
-            job_id = job.get("job_id", "?")
-            sender = job.get("sender", "?")
-            filename = job.get("filename", "?")
             start_time = job.get("start_time", 0)
             elapsed = time.time() - start_time if start_time else 0
-            elapsed_str = f"{int(elapsed)}s" if elapsed < 60 else f"{int(elapsed/60)}m{int(elapsed%60)}s"
-            status = job.get("status", "running")
-            tag = "" if status == "running" else "  [yellow]finished - collect with 'homie attach'[/]"
-            console.print(f"  [cyan]{job_id}[/]  {filename}  from [green]{sender}[/]  ({elapsed_str}){tag}")
+            elapsed_str = f"{int(elapsed)}s" if elapsed < 60 else f"{int(elapsed / 60)}m{int(elapsed % 60)}s"
+            tag = "" if job.get("status") == "running" else "  [dim]finished[/]"
+            console.print(
+                f"  [cyan]{job.get('job_id', '?')}[/]  {job.get('filename', '?')}  "
+                f"from [green]{job.get('sender', '?')}[/]  ({elapsed_str}){tag}"
+            )
             total_jobs += 1
-
     if total_jobs == 0:
         console.print("\n[dim]No jobs currently running on any peer[/]")
 
 
 @cli.command()
-@click.argument("job_id")
-@click.option("--local", "-l", is_flag=True, help="Kill job running locally (as plug)")
-@click.option("--peer", "-p", default=None, help="Kill on specific peer (by name)")
-@click.option("--wait", "-w", default=3, help="Seconds to wait for peer discovery")
-def kill(job_id: str, local: bool, peer: str, wait: int):
-    """Kill a running job by ID.
+@click.argument("run_ids", nargs=-1, required=True)
+@click.option("--local", "-l", is_flag=True, help="Kill a job running on this machine (as plug)")
+def kill(run_ids: tuple, local: bool):
+    """Stop runs you started (or, with --local, a job running on your machine)."""
+    from .runs import RunState, request_cancel, resolve_run, supervisor_alive
 
-    As a mooch: kills jobs you sent to peers.
-    As a plug (--local): kills any job running on your machine.
-    """
-    config = get_or_create_config()
-
-    # Local kill - plug killing job on their own machine
     if local:
         from .container import ContainerExecutor
         executor = ContainerExecutor()
-        if executor.kill_job(job_id):
-            console.print(f"[green]✓[/] Killed local job [cyan]{job_id}[/]")
+        for rid in run_ids:
+            if executor.kill_job(rid):
+                console.print(f"[green]✓[/] Killed local job [cyan]{rid}[/]")
+            else:
+                console.print(f"[yellow]Job {rid} not found locally[/] [dim](native runs stop with 'homie up')[/]")
+        return
+
+    config = get_or_create_config()
+    for raw in run_ids:
+        rid = resolve_run(raw)
+        if not rid:
+            console.print(f"[red]No run matching '{raw}'[/]")
+            continue
+        state = RunState.load(rid)
+        if state and state.terminal:
+            console.print(f"[dim]Run {rid} already {state.status}[/]")
+            continue
+        request_cancel(rid)
+        if not supervisor_alive(state):
+            # Nobody is watching the run: stop its job directly
+            if state and state.job_id and state.peer_ip:
+                from .scheduler import Peer as _P
+                Client(config).kill_job(_P(name=state.peer, ip=state.peer_ip, port=state.peer_port),
+                                        state.job_id, state.job_token or "")
+            if state:
+                state.status, state.error, state.finished = "killed", "Killed", time.time()
+                state.save()
+            console.print(f"[green]✓[/] Killed run [cyan]{rid}[/]")
+            continue
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            state = RunState.load(rid)
+            if state and state.terminal:
+                break
+            time.sleep(0.5)
+        if state and state.terminal:
+            console.print(f"[green]✓[/] Killed run [cyan]{rid}[/]")
         else:
-            console.print(f"[yellow]Job {job_id} not found locally[/]")
-        return
-
-    # Remote kill - mooch killing their own job on a peer
-    cached_peers = _get_peers_from_cache(config)
-
-    if cached_peers:
-        peer_list = cached_peers
-    else:
-        console.print(f"[dim]Discovering peers for {wait} seconds...[/]")
-        discovery = Discovery(config)
-        discovery.start(listen=False)
-        time.sleep(wait)
-        peer_list = discovery.get_peers()
-        discovery.stop()
-
-    if not peer_list:
-        console.print("[yellow]No peers found[/]")
-        return
-
-    client = Client(config)
-
-    # If peer specified, only try that one
-    if peer:
-        target_peers = [p for p in peer_list if p.name == peer]
-        if not target_peers:
-            console.print(f"[red]Peer '{peer}' not found[/]")
-            return
-    else:
-        target_peers = peer_list
-
-    # Try to kill on each peer
-    killed = False
-    for p in target_peers:
-        success = client.kill_job(p, job_id)
-        if success:
-            console.print(f"[green]✓[/] Killed job [cyan]{job_id}[/] on {p.name}")
-            killed = True
-            break
-
-    if not killed:
-        console.print(f"[yellow]Job {job_id} not found, not authorized, or already completed[/]")
+            console.print(f"[yellow]Asked run {rid} to stop; its peer hasn't confirmed yet[/]")
 
 
 @cli.command()
@@ -589,12 +621,37 @@ def kill(job_id: str, local: bool, peer: str, wait: int):
 @click.option("--timeout", type=int, help="Set job timeout in seconds (0 = no limit)")
 @click.option("--max-jobs", type=int, help="Max jobs this machine runs at once")
 @click.option("--pids", type=int, help="Max processes/threads per job")
-def config(cpu: float, memory: str, timeout: int, max_jobs: int, pids: int):
+@click.option("--allow-builds/--no-builds", default=None, help="Build dependency environments for jobs (pip, with internet)")
+@click.option("--allow-network/--no-network", default=None, help="Let jobs that ask for --net reach the internet")
+@click.option("--allow-native/--no-native", default=None,
+              help="Run jobs outside Docker (needed to share an Apple GPU). No sandbox: trusted friends only")
+@click.option("--cache-gb", type=float, help="Disk for cached code/data/checkpoints")
+@click.option("--grace", type=int, help="Seconds a job gets to save before shutdown stops it")
+def config(cpu: float, memory: str, timeout: int, max_jobs: int, pids: int, allow_builds, allow_network,
+           allow_native, cache_gb: float, grace: int):
     """Show or update configuration."""
     cfg = get_or_create_config()
-
-    # Update config if options provided
     changed = False
+    for value, attr, label in (
+        (allow_builds, "allow_builds", "Dependency builds"),
+        (allow_network, "allow_network_jobs", "Internet access for --net jobs"),
+        (allow_native, "allow_native_runs", "Native (non-Docker) runs"),
+    ):
+        if value is not None:
+            setattr(cfg, attr, value)
+            changed = True
+            console.print(f"[green]✓[/] {label} {'allowed' if value else 'off'}")
+    if allow_native:
+        console.print("[yellow]  Native runs have no sandbox: jobs run as you, with access to your files.[/]")
+    if cache_gb is not None:
+        cfg.cache_max_gb = cache_gb
+        changed = True
+        console.print(f"[green]✓[/] Cache limit set to {cache_gb:g} GB")
+    if grace is not None:
+        cfg.preempt_grace_seconds = grace
+        changed = True
+        console.print(f"[green]✓[/] Shutdown grace set to {grace}s")
+
     if cpu is not None:
         cfg.container_cpu_limit = cpu
         changed = True
@@ -635,11 +692,16 @@ def config(cpu: float, memory: str, timeout: int, max_jobs: int, pids: int):
     console.print(f"  [dim]Max Jobs:[/]         {cfg.max_concurrent_jobs} at once")
     console.print(f"  [dim]Process Limit:[/]    {cfg.container_pids_limit}")
     console.print(f"  [dim]Keep Results:[/]     {cfg.result_retention // 60} min")
+    console.print(f"  [dim]Builds:[/]           {'yes' if cfg.allow_builds else 'no'}")
+    console.print(f"  [dim]Internet (--net):[/] {'yes' if cfg.allow_network_jobs else 'no'}")
+    console.print(f"  [dim]Native runs:[/]      {'yes' if cfg.allow_native_runs else 'no'}")
+    console.print(f"  [dim]Cache:[/]            {cfg.cache_max_gb:g} GB")
+    console.print(f"  [dim]Shutdown grace:[/]   {cfg.preempt_grace_seconds}s")
     console.print()
     console.print(f"  [dim]Default Env:[/]      {cfg.default_env} ({cfg.envs.get(cfg.default_env, 'not set')})")
     console.print(f"  [dim]Environments:[/]     {len(cfg.envs)} configured")
     console.print()
-    console.print(f"[dim]Config file: ~/.homie/config.yaml[/]")
+    console.print(f"[dim]Config file: {homie_dir() / 'config.yaml'}[/]")
 
 
 @cli.command()
@@ -701,7 +763,6 @@ def whoami():
 @click.argument("ip")
 def add(ip: str):
     """Add a peer by IP address (for networks that block broadcast)."""
-    from pathlib import Path
 
     # Validate IP format (basic check)
     parts = ip.split(".")
@@ -709,7 +770,7 @@ def add(ip: str):
         console.print(f"[red]Invalid IP address: {ip}[/]")
         sys.exit(1)
 
-    peers_file = Path.home() / ".homie" / "peers"
+    peers_file = homie_dir() / "peers"
     peers_file.parent.mkdir(parents=True, exist_ok=True)
 
     # Load existing peers
@@ -732,9 +793,8 @@ def add(ip: str):
 @click.argument("ip")
 def remove(ip: str):
     """Remove a direct peer by IP address."""
-    from pathlib import Path
 
-    peers_file = Path.home() / ".homie" / "peers"
+    peers_file = homie_dir() / "peers"
 
     if not peers_file.exists():
         console.print(f"[yellow]No direct peers configured[/]")
@@ -756,9 +816,8 @@ def remove(ip: str):
 @cli.command("list-direct")
 def list_direct():
     """List manually added peer IPs."""
-    from pathlib import Path
 
-    peers_file = Path.home() / ".homie" / "peers"
+    peers_file = homie_dir() / "peers"
 
     if not peers_file.exists():
         console.print("[dim]No direct peers configured[/]")

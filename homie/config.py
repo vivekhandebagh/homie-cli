@@ -1,16 +1,26 @@
 """Configuration handling for Homie Compute."""
 
+import dataclasses
 import os
 import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
 
 import yaml
 
 
-HOMIE_DIR = Path.home() / ".homie"
-CONFIG_FILE = HOMIE_DIR / "config.yaml"
+def homie_dir() -> Path:
+    """Folder holding config, caches, runs and history.
+
+    HOMIE_HOME overrides ~/.homie, so several peers can run on one machine
+    (tests, simulated networks) without sharing state.
+    """
+    override = os.environ.get("HOMIE_HOME")
+    return Path(override).expanduser() if override else Path.home() / ".homie"
+
+
+def config_file() -> Path:
+    return homie_dir() / "config.yaml"
 
 
 @dataclass
@@ -25,11 +35,19 @@ class HomieConfig:
     # Container settings (for plug)
     container_cpu_limit: float = 2.0
     container_memory_limit: str = "4g"
-    container_timeout: int = 600  # seconds; 0 or less means no limit
+    container_timeout: int = 86400  # seconds; 0 or less means no limit
     container_network: str = "none"
     container_pids_limit: int = 512  # processes + threads (PyTorch uses many threads)
     max_concurrent_jobs: int = 1  # jobs this machine runs at once; extra jobs are refused
     result_retention: int = 3600  # seconds a finished job's output is kept for re-attach
+
+    # What this machine lets other people's jobs do (for plug)
+    allow_builds: bool = True  # build dependency images (pip install, with internet)
+    allow_network_jobs: bool = False  # jobs asking for --net get internet access
+    allow_native_runs: bool = False  # run jobs outside Docker (needed for Apple GPUs); trusted friends only
+    cache_max_gb: float = 30.0  # cached code, data and checkpoints kept on disk
+    checkpoint_poll_seconds: float = 10.0  # how often /checkpoints is synced back
+    preempt_grace_seconds: int = 30  # time a job gets to save before it's stopped
 
     # Environment settings (for mooch)
     envs: dict = field(default_factory=lambda: {"py": "python:3.11-slim"})
@@ -40,51 +58,39 @@ class HomieConfig:
     peer_timeout: float = 10.0
 
 
+_FIELDS = {f.name for f in dataclasses.fields(HomieConfig)}
+
+
 def ensure_homie_dir() -> Path:
     """Ensure the .homie directory exists."""
-    HOMIE_DIR.mkdir(parents=True, exist_ok=True)
-    return HOMIE_DIR
+    d = homie_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    return d
 
 
 def load_config() -> HomieConfig:
     """Load configuration from file, or create default."""
-    if CONFIG_FILE.exists():
-        with open(CONFIG_FILE) as f:
+    path = config_file()
+    if path.exists():
+        with open(path) as f:
             data = yaml.safe_load(f) or {}
-        # Handle migration from old config format
-        # Remove deprecated fields
-        data.pop("container_image", None)
-        return HomieConfig(**data)
+        # Ignore fields from older or newer versions
+        return HomieConfig(**{k: v for k, v in data.items() if k in _FIELDS})
     return HomieConfig()
 
 
 def save_config(config: HomieConfig) -> None:
     """Save configuration to file."""
     ensure_homie_dir()
-    data = {
-        "name": config.name,
-        "discovery_port": config.discovery_port,
-        "worker_port": config.worker_port,
-        "group_secret": config.group_secret,
-        "container_cpu_limit": config.container_cpu_limit,
-        "container_memory_limit": config.container_memory_limit,
-        "container_timeout": config.container_timeout,
-        "container_network": config.container_network,
-        "container_pids_limit": config.container_pids_limit,
-        "max_concurrent_jobs": config.max_concurrent_jobs,
-        "result_retention": config.result_retention,
-        "envs": config.envs,
-        "default_env": config.default_env,
-        "heartbeat_interval": config.heartbeat_interval,
-        "peer_timeout": config.peer_timeout,
-    }
-    with open(CONFIG_FILE, "w") as f:
-        yaml.dump(data, f, default_flow_style=False)
+    path = config_file()
+    with open(path, "w") as f:
+        yaml.dump(dataclasses.asdict(config), f, default_flow_style=False)
+    os.chmod(path, 0o600)  # holds the group secret
 
 
 def get_or_create_config() -> HomieConfig:
     """Get existing config or create and save a new one."""
-    if CONFIG_FILE.exists():
+    if config_file().exists():
         return load_config()
     config = HomieConfig()
     save_config(config)
